@@ -38,6 +38,7 @@ import media  # noqa: E402
 import rawhook  # noqa: E402
 from dshbridge import DshBridge  # noqa: E402
 from memory import Memory  # noqa: E402
+from seqretry import SeqReplay  # noqa: E402
 from textfix import strip_meta_leak, strip_sources  # noqa: E402
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -63,6 +64,12 @@ PERMANENT_SEND_ERRORS = (
 # 不是群或网络的问题。这种要单独告诉用户，别混进「发不出去」里。
 OWNER_OPENID = "82952E5885E92B9FACA668D1CC5DF08E"  # 深海渔民（dsh-bot 视角）
 MODULE_ERROR_NOTIFIED: dict[str, float] = {}       # 同一错误 1 小时内只私信一次
+
+# 40054005「消息被去重」：不重启、不换池子，把失败的那一对 (msg_id, msg_seq) 原样再发几次，
+# 看平台是不是自己判重了（seqretry.py）。失败那条消息本身还有机会救回来。
+SEQ_RETRIES = 2          # 失败后最多再试 2 次（共 3 次）
+SEQ_RETRY_DELAY = 1.0    # 第 n 次重试前等 n 秒
+SEQ_REPLAY: SeqReplay | None = None
 
 # ── 日志 ────────────────────────────────────────────────────────────────────
 # 两份落点：
@@ -705,6 +712,29 @@ async def _confirm_continue(group, since_id, remaining, sent_count):
     return decision == "CONTINUE", last_id
 
 
+async def _send_part(group, part, msg_id, quote, use_md):
+    """发一条气泡。引用发送失败就退回不带引用，但 40054005 不在这里吞——
+    那个交给 send_group 的同 seq 重试，别把它换成一次新的 seq 消耗。"""
+    try:
+        if use_md:
+            # QQ 的 @ 标签只在 markdown 消息里渲染
+            await CLIENT.group.send_markdown(group, part, msg_id=msg_id,
+                                             quote_message_id=quote)
+        else:
+            await CLIENT.group.send_message(group, part, msg_id=msg_id,
+                                            quote_message_id=quote)
+    except Exception as exc:
+        if getattr(exc, "err_code", None) == 40054005:
+            raise
+        if not quote:
+            raise
+        log.warning("引用发送失败，退回不带引用 group=%s", group[:8])
+        if use_md:
+            await CLIENT.group.send_markdown(group, part, msg_id=msg_id)
+        else:
+            await CLIENT.group.send_message(group, part, msg_id=msg_id)
+
+
 async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> bool:
     """返回是否至少发出了一条；同群发送串行，中途被追问会停掉剩余气泡。"""
     text, had_src = strip_sources(text)   # 2026-11-03 群聊不带搜索来源/链接
@@ -762,24 +792,29 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
 
                 quote = quote_id if i == 0 else None
                 use_md = "qqbot-at-user" in part
-                try:
-                    if use_md:
-                        # QQ 的 @ 标签只在 markdown 消息里渲染
-                        await CLIENT.group.send_markdown(
-                            group, part, msg_id=msg_id,
-                            quote_message_id=quote)
-                    else:
-                        await CLIENT.group.send_message(
-                            group, part, msg_id=msg_id,
-                            quote_message_id=quote)
-                except Exception:
-                    if not quote:
-                        raise
-                    log.warning("引用发送失败，退回不带引用 group=%s", group[:8])
-                    if use_md:
-                        await CLIENT.group.send_markdown(group, part, msg_id=msg_id)
-                    else:
-                        await CLIENT.group.send_message(group, part, msg_id=msg_id)
+                attempt = 0
+                while True:
+                    try:
+                        if attempt == 0 or SEQ_REPLAY is None:
+                            await _send_part(group, part, msg_id, quote, use_md)
+                        else:
+                            with SEQ_REPLAY.replay(group) as pinned:
+                                await _send_part(group, part, msg_id, quote, use_md)
+                            if pinned:
+                                log.info("40054005 同 seq 重试成功 group=%s: %s",
+                                         group[:8], part[:60])
+                            else:
+                                log.info("40054005 重试成功（没记到上次的 seq，用的新 seq）group=%s",
+                                         group[:8])
+                        break
+                    except qqexc.ModuleError as exc:
+                        if (getattr(exc, "err_code", None) != 40054005
+                                or attempt >= SEQ_RETRIES):
+                            raise
+                        attempt += 1
+                        log.warning("40054005 消息被去重，同 seq 重试 %d/%d group=%s: %s",
+                                    attempt, SEQ_RETRIES, group[:8], part[:40])
+                        await asyncio.sleep(SEQ_RETRY_DELAY * attempt)
                 _record_own(group, part)
                 MEMORY.mark_bot_spoke(group)
                 sent_count += 1
@@ -1748,7 +1783,7 @@ async def start_bridge():
 # ---------------- 启动 ----------------
 
 async def main():
-    global CONFIG, MEMORY, BRAIN, CLIENT
+    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY
 
     CONFIG = configparser.ConfigParser()
     CONFIG.read(BASE_DIR / "config.ini", encoding="utf-8")
@@ -1782,6 +1817,8 @@ async def main():
     except qqexc.ModuleError as exc:
         await report_module_error(exc, "QQClient() 构造")
         raise
+    SEQ_REPLAY = SeqReplay(CLIENT.public)
+    log.info("40054005 同 seq 重试已就绪")
 
     send_token = CONFIG.get("send", "token", fallback="").strip()
 
