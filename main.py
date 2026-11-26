@@ -867,18 +867,22 @@ def _record_own(group, text):
 
 
 async def send_dc_text(openid: str, text: str) -> str:
-    """私信发送：彩色字只留文字，别把原始 LaTeX 发出去。
+    """私信发送：有彩色字就走 markdown，失败退回纯文本。
 
-    私信的 markdown 暂时发不了：botsns 的 `dc/chat/send_markdown.py:42` 读
-    `payload['content']`，而实际字段是 `payload['markdown']['content']`，一调就
-    KeyError。botsns 不能改，所以私信先不走 markdown；等库修好再开。
-    返回实际发出去的文字，调用方拿去记上下文。
+    返回实际发出去的文字（已规范化），调用方拿去记上下文。
     """
-    sent = markup.strip_colors(text)
-    if not sent.strip():
-        return ""
-    await CLIENT.dc.send_message(openid, sent)
-    return sent
+    text, colors = markup.normalize_colors(text)
+    if colors:
+        try:
+            await CLIENT.dc.send_markdown(openid, text)
+            return text
+        except Exception:
+            log.warning("私信 markdown 发送失败，退回纯文本 %s", openid[:8], exc_info=True)
+            text = markup.strip_colors(text)
+            if not text.strip():
+                return ""
+    await CLIENT.dc.send_message(openid, text)
+    return text
 
 
 def _quote_mode() -> str:

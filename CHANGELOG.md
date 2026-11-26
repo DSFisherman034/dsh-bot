@@ -2,6 +2,16 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-11-26 · v0.75.2 私信也走 markdown
+
+- 用户本地修了 botsns `actions/dc/chat/send_markdown.py:42` 的日志字段（`payload['content']` →
+  `payload['markdown']['content']`），17:25 已部署到 `/opt/qqbot`；dsh-bot 不用再自己绕。
+- `send_dc_text`：有彩色字就 `CLIENT.dc.send_markdown()`，任何失败退回纯文本；
+  `/send_dc` 和私信回复都走它。persona 去掉「私信发不了颜色」。
+- 17:32 实测：`发送markdown: （私信彩色字测试）…`，payload `msg_type=2` + `markdown.content`，
+  `POST /v2/users/…/messages` 200，没触发 fallback。
+- 单聊 markdown 官方文档写的是「发 ✅ / 收 ❌」，所以私信能显示颜色，但收不到 markdown 消息。
+
 ## 2026-11-26 · v0.75.1 彩色字内容保护
 
 - `markup._colorable` 除了 `$`/花括号/反斜杠/换行，再挡 `% &# _ ^ ~ < >`：彩色内容里出现
