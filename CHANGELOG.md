@@ -2,6 +2,27 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-11-26 · v0.75 彩色字：QQ markdown 的 LaTeX 颜色
+
+- 起因：用户要 bot 也能写彩色字，格式 `$\textcolor{#RRGGBB}{内容}$`（都报那边已经有了）。
+- 平台事实（[QQ 文档「Markdown 扩展语法」](https://docs.mi65.cn/develop/api-v2/server-inter/message/type/markdown-extension.html)）：
+  颜色属于 LaTeX 扩展，必须放在 markdown 消息（`msg_type=2`）的 `$...$` 里；文档示例用
+  `$\textcolor{#27AE60}{\text{我}}\textcolor{#E74C3C}{\text{厉}}...$` 和 `$\color{red}{\text{红}}$`。
+- 新增 `markup.py`：把模型写的各种变体统一成 `$\textcolor{#RRGGBB}{\text{内容}}$`——
+  补 `$`、去 `\text{}`/补 `\text{}`、三位色补成六位、`\color{red}` 换成 HEX、相邻两段并进一对 `$`
+  （避免 `$$` 被当成块公式）；颜色写坏、内容里带 `$`/花括号/反斜杠、或括号不闭合时**放弃上色只留文字**，
+  别把原始 LaTeX 发进群。
+- `main.py`：`send_group` 先规范化再拆条；气泡里有 `\textcolor` 就走 `send_markdown`；
+  彩色字 markdown 发送失败时退回纯文本（去掉颜色标记），不丢整条消息。
+  私信不走 markdown：botsns 的 `dc/chat/send_markdown.py:42` 读 `payload['content']`
+  （实际是 `payload['markdown']['content']`），一调就 KeyError；库不能改，所以私信里
+  `send_dc_text()` 只剥掉颜色标记发纯文本，别把原始 LaTeX 发出去。`/send_dc` 也走它。
+- 提示词：`build_dsh_prompt` 尾注加一句写法 + `agent/AGENTS.md`/`persona.md` 新增「彩色字」一节：
+  一条最多一处、只染两三个字，颜色跟情绪走，普通聊天不用；别人问就糊弄，别解释后台。
+- 单测 `reference/color_markup_check.py`（15 条：canonical / 不带 `\text{}` / 三位色 / 小写 / 颜色名 /
+  没写 `$` / 相邻 `$$` / 中间有字 / 普通 `$5` 不动 / 坏色号 / 内容带 `$` / 不闭合 / 空内容）。
+- 待观察：QQ 客户端对 `\text{}`+中文的渲染效果；彩色字会不会被用得太勤（人设已限「一条最多一处」）。
+
 ## 2026-11-24 · v0.74 40054005：同 seq 重试，先把丢的消息捞回来
 
 - 起因：群里 `send_group group=CA0C93D7` 报 `40054005 消息被去重。请确保每次请求使用不同的msgseq值`，

@@ -35,6 +35,7 @@ from brain import Brain  # noqa: E402
 from render import QUOTE_CLIP, quoted_author, render_incoming  # noqa: E402
 import material  # noqa: E402
 import media  # noqa: E402
+import markup  # noqa: E402
 import rawhook  # noqa: E402
 from dshbridge import DshBridge  # noqa: E402
 from memory import Memory  # noqa: E402
@@ -410,9 +411,11 @@ async def handle_dc(message):
             if not text:
                 return
         await asyncio.sleep(_typing_delay(text))
-        await CLIENT.dc.send_message(message.author.openid, text)
-        _record_own(group, text)
-        log.info("私信回复 %s: %s", who, text[:60])
+        sent = await send_dc_text(message.author.openid, text)
+        if not sent:
+            return
+        _record_own(group, sent)
+        log.info("私信回复 %s: %s", who, sent[:60])
     except qqexc.ModuleError as exc:
         await report_module_error(exc, f"handle_dc {group}")
     except Exception:
@@ -726,6 +729,12 @@ async def _send_part(group, part, msg_id, quote, use_md):
     except Exception as exc:
         if getattr(exc, "err_code", None) == 40054005:
             raise
+        if use_md and "\\textcolor" in part and "qqbot-at-user" not in part:
+            # 彩色字走不了 markdown（权限/主动消息限制）时退回纯文本，别把整条消息丢了
+            log.warning("彩色字 markdown 失败，退回纯文本 group=%s", group[:8])
+            await CLIENT.group.send_message(group, markup.strip_colors(part),
+                                            msg_id=msg_id, quote_message_id=quote)
+            return
         if not quote:
             raise
         log.warning("引用发送失败，退回不带引用 group=%s", group[:8])
@@ -740,6 +749,9 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
     text, had_src = strip_sources(text)   # 2026-11-03 群聊不带搜索来源/链接
     if had_src:
         log.info("剥掉搜索来源 group=%s: %r", group[:8], (text or "")[:60])
+    text, colors = markup.normalize_colors(text)
+    if colors:
+        log.debug("彩色字 %d 处 group=%s", colors, group[:8])
     searches = IMG_SEARCH_RE.findall(text or "")
     if searches:
         log.info("模型用了 img-search %d 次：%r", len(searches), searches[:3])
@@ -791,7 +803,8 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
                         continue
 
                 quote = quote_id if i == 0 else None
-                use_md = "qqbot-at-user" in part
+                # 彩色字是 QQ markdown 的 LaTeX 扩展，只有 markdown 消息才渲染
+                use_md = "qqbot-at-user" in part or "\\textcolor" in part
                 attempt = 0
                 while True:
                     try:
@@ -851,6 +864,21 @@ def _record_own(group, text):
     MEMORY.add_message(
         group, None, CONFIG.get("bot", "name", fallback="DSH"), "self", text, is_bot=True
     )
+
+
+async def send_dc_text(openid: str, text: str) -> str:
+    """私信发送：彩色字只留文字，别把原始 LaTeX 发出去。
+
+    私信的 markdown 暂时发不了：botsns 的 `dc/chat/send_markdown.py:42` 读
+    `payload['content']`，而实际字段是 `payload['markdown']['content']`，一调就
+    KeyError。botsns 不能改，所以私信先不走 markdown；等库修好再开。
+    返回实际发出去的文字，调用方拿去记上下文。
+    """
+    sent = markup.strip_colors(text)
+    if not sent.strip():
+        return ""
+    await CLIENT.dc.send_message(openid, sent)
+    return sent
 
 
 def _quote_mode() -> str:
@@ -1317,6 +1345,9 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
         )
     tail = (
         split_line
+        + "想让句中几个字换个颜色，写成 $\\textcolor{#RRGGBB}{那几个字}$"
+        "（QQ markdown 的 LaTeX 扩展，例如 $\\textcolor{#FF0000}{大肥鱼}$）；"
+        "一条最多一处、只染几个字，普通聊天不用，别整句上色。\n"
         + "想附带一张表情包，就另起一行写 [[img-search:一句话]]——描述眼前这件事或这个情绪"
         "（例如 [[img-search:被夸了有点飘]]、[[img-search:困得睁不开眼]]、[[img-search:他说了个离谱的]]），"
         "系统会去图库里按语义搜最像的一张；找不到就不发图，别编哈希、也别写图片名。"
@@ -1871,7 +1902,7 @@ async def main():
             if not text:
                 return {"ok": False, "error": "only sources, nothing to send"}
         try:
-            await CLIENT.dc.send_message(openid, text)
+            sent = await send_dc_text(openid, text)
         except qqexc.ModuleError as exc:
             await report_module_error(exc, "send_dc_api")
             return {"ok": False, "error": "botsns 库错误（详见日志/私信）",
@@ -1879,7 +1910,9 @@ async def main():
         except Exception as exc:
             log.exception("私信发送失败")
             return {"ok": False, "error": str(exc)}
-        _record_own("dc:" + openid, text)
+        if not sent:
+            return {"ok": False, "error": "empty after color strip"}
+        _record_own("dc:" + openid, sent)
         return {"ok": True}
 
     @CLIENT.app.app.get("/image_scope")
