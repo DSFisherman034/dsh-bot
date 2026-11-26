@@ -267,18 +267,24 @@ async def enrich_attachments(message, content: str) -> str:
 # ---------------- 回调 ----------------
 
 class Callbacks(QQCallbacks):
-    """一律立即 return None（不阻塞 webhook），真正回复丢给后台任务。"""
+    """一律立即 return None（不阻塞 webhook），真正回复丢给后台任务。
 
-    async def when_get_dc_message(self, message):
+    botsns 2026-11-26 把回调名从 `when_get_*` 改成了 `on_get_*`（见
+    `/opt/qqbot/botsns/QQClient/app/callback_template.py` 和 qqbot/main.py）；
+    旧进程一直跑着 11-15 加载的旧库所以没断，17:32 重启后才暴露：消息能收、
+    回调不触发。这里跟新名字对齐。
+    """
+
+    async def on_get_dc_message(self, message):
         asyncio.create_task(handle_dc(message))
         return None
 
-    async def when_get_group_message(self, message):
+    async def on_get_group_message(self, message):
         # 「接收全部消息」模式：@ 也走这里，mentions 里能看出是不是叫我
         asyncio.create_task(handle_group(message, addressed=is_addressed(message)))
         return None
 
-    async def when_get_group_at_message(self, message):
+    async def on_get_group_at_message(self, message):
         # 「仅 @ 时说话」模式：所有消息都走这里，mention 信息不保证有
         asyncio.create_task(handle_group(message, addressed=True))
         return None

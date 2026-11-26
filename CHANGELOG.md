@@ -2,6 +2,20 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-11-26 · v0.75.3 收消息不处理：回调名跟 botsns 对齐
+
+- 现象：17:34–17:39 群里几条消息 webhook 都 200、botsns 也打了「收到包」，
+  但 `messages` 不写、DSH 不跑、群里不回；私信同样。
+- 原因：用户 16:27 推的新 botsns 把回调名从 `when_get_*` 改成了 `on_get_*`
+  （`QQClient/app/callback_template.py` + `QQClient/app/main.py`）。dsh-bot 进程是 11-15 起的，
+  内存里还是旧库，所以一直没断；17:32 重启后加载新库，dsh-bot 的 `Callbacks` 还定义
+  `when_get_*`，botsns 调 `on_get_*` 落到基类的空方法上，消息被静默丢弃。
+- 修复：`Callbacks` 三个方法改成 `on_get_dc_message` / `on_get_group_message` /
+  `on_get_group_at_message`。用 Ed25519 签了一条假 webhook 测 inbound（只写库的 DSH 自己消息），
+  `messages` 成功落库。
+- 教训：botsns 更新后、重启 dsh-bot 之前，先核对 `callback_template.py` 和
+  `QQClient/app/main.py` 里的回调方法名；旧进程会掩盖这种接口改名。
+
 ## 2026-11-26 · v0.75.2 私信也走 markdown
 
 - 用户本地修了 botsns `actions/dc/chat/send_markdown.py:42` 的日志字段（`payload['content']` →
