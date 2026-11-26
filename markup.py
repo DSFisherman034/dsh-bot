@@ -82,8 +82,8 @@ def _unwrap(content: str) -> str:
 
 
 def _colorable(body: str) -> bool:
-    """内容里不能有会破坏 `\\text{}` / `$...$` 的字符（含换行）。"""
-    return bool(body) and not any(ch in body for ch in "\\{}$\n\r")
+    """内容里不能有会破坏 `\\text{}` / `$...$` 的字符（含换行和分条标记）。"""
+    return bool(body) and not any(ch in body for ch in "\\{}$%&#_^~\n\r<>")
 
 
 def _parse(text: str) -> list[tuple]:
