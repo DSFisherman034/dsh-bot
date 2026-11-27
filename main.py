@@ -1139,6 +1139,23 @@ def _is_punct_only(text: str) -> bool:
     return bool(t) and all(ch in "?？!！。…~～" for ch in t)
 
 
+def _recent_self_short(fresh, limit=3) -> list[str]:
+    """自己最近几条都很短时，把用过的字列出来，提醒这轮别再用同一个收尾。"""
+    out = []
+    for r in reversed(fresh or []):
+        if not r[3]:
+            continue
+        t = _squeeze(_plain_message(r[1] or "")).lower()
+        if not t:
+            continue
+        if len(t) > 6:
+            break
+        out.append(t)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def weight_hint(group: str, fresh=None) -> str:
     """这轮该回多少：对方给多少，你就回多少（v0.73）。
 
@@ -1155,9 +1172,24 @@ def weight_hint(group: str, fresh=None) -> str:
     squeezed = _squeeze(plain)
 
     if _is_bare_ack(text):
-        return ("分量：对方这句只是应了一声，没有新信息。你最多回三四个字——"
-                "「对」「嗯」「哦」「？」「草」这种，或者 SKIP；不要加观察、不要反问原因、"
-                "不要演情绪、不要解释，也别把它当成可以发挥的段子。")
+        # 别把「嗯」当默认答案：v0.73 之后模型对应声固定回一个「嗯」，像自动应答机。
+        # 每次随机挑一种接法，只给行为不给台词，否则只是把一个固定答案换成另一个。
+        used = list(dict.fromkeys(_recent_self_short(fresh)))
+        tail = ""
+        if used:
+            shown = "、".join(f"「{w}」" for w in used)
+            tail = f"（你最近已经回过 {shown}，这轮别再来一次。）"
+        if _last_bot_asked(fresh):
+            return ("分量：对方是在答你上一句，不是开新话题。别用「嗯」「哦」收尾——"
+                    "把下一步说一句（那你去/那我来/那就这样），或者干脆 SKIP。" + tail)
+        pick = random.choice((
+            "回一个字就行，但不是「嗯」——换一个，或者丢个「？」。",
+            "接住他刚说的那个词说半句，别多。",
+            "别回收到式的应答（嗯/行/哦/听你的），没什么可接就 SKIP。",
+        ))
+        return ("分量：对方这句只是应了一声，没有新信息。" + pick +
+                "没有上下文可接（比如冷不丁一个「对」）就一个字或 SKIP，"
+                "别硬编一句像在答应什么的话；不要观察、不要反问原因、不要演情绪。" + tail)
     if _is_punct_only(text):
         return ("分量：对方只丢了一个问号/标点。你回一个「？」或者一句很短的反问就够了，"
                 "不要长篇解释；没把握就 SKIP。")
@@ -1167,7 +1199,8 @@ def weight_hint(group: str, fresh=None) -> str:
     if any(k in plain for k in QUESTION_WORDS):
         return ("分量：对方在问你，正常答，答案要给全；答完就停，别顺手补一段科普、总结或新话题。")
     if 0 < len(squeezed) <= 12:
-        return ("分量：对方就半句话。你也半句，接住就行——不补充、不追问、不总结、不往深里讲。")
+        return ("分量：对方就半句话。你也半句，接住就行——不补充、不追问、不总结、不往深里讲。"
+                "别每次都接成同一种句式（比如总在复述对方说了什么）。")
     if len(squeezed) <= 40:
         return ("分量：对方一句话，你也一句话。挑最想接的那个点说，不用面面俱到。")
     return ("分量：对方说了不少，正常接；不用每条都答满，接住最想接的一句就行。")
