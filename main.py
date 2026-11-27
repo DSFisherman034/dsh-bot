@@ -1625,6 +1625,12 @@ SUMMARY_INTERVAL = 1800
 SUMMARY_MIN_MESSAGES = 12
 
 
+def _memory_clip(content: str) -> str:
+    """记忆摘要的单条上限。带图消息是「描述｜文字：OCR」，不能再按 160 字截。"""
+    text = (content or "").strip()
+    return text[:320] if text.startswith("[图:") else text[:160]
+
+
 async def summarize_group(group: str) -> int:
     """把一批群消息压成 1-3 条事件记忆，存库；失败不推进游标。"""
     if BRAIN is None:
@@ -1636,11 +1642,17 @@ async def summarize_group(group: str) -> int:
     lines = []
     for author, content, ts, _ in rows:
         clock = datetime.fromtimestamp(ts).strftime("%H:%M")
-        lines.append(f"[{clock}] {author}: {(content or '').strip()[:160]}")
+        lines.append(f"[{clock}] {author}: {_memory_clip(content)}")
     system = (
-        "你是群聊记录员。从下面的群聊里提取 1-3 条值得以后记住的群内事件/约定/变化"
-        "（谁做了什么、群里发生了什么），每条一句话，只写事实，不评价、不编造，"
-        "不要 Markdown，不要编号。没有就只输出 NONE。"
+        "你是群聊记录员。从下面的群聊里提取 1-3 条值得以后记住的群内事件/约定/变化。\n"
+        "每条一句话，只写事实，不评价、不编造，不要 Markdown，不要编号。\n"
+        "写清具体对象：涉及哪个项目/扩展/仓库/issue 编号，用原名写出来；"
+        "技术问题要写清是什么问题、谁提的、结论是什么（修复/关闭/回复/没下文），"
+        "不要只写「Minecraft」「代码修复」「游戏」这种泛称。\n"
+        "截图里有明确结论（issue 被修复/关闭、版本号、报错）就写进事件，别只写「发了截图」。\n"
+        "群友吐槽识图/回复不算主要事件，除非没有别的事可记。\n"
+        "例：A 提的某 VSCode 扩展参数补全 bug，作者用 PR #123 修复并关闭。\n"
+        "没有就只输出 NONE。"
     )
     try:
         text = await BRAIN.complete(
