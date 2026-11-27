@@ -2,6 +2,20 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-11-27 · v0.78 识图先给结论：issue 截图要写谁修了/关了什么
+
+- 起因：同一张 tp issue 截图，v0.76 的 OCR 只从顶部抄到「Additional context」，
+  160 字就截断，最底下的「DaanV2 ... #765 ... closed」根本没进来；描述又是
+  「一张关于Minecraft基岩版代码修复的GitHub Issue记录截图」，事件摘要只能跟着泛化。
+- 改法：`ANALYZE_PROMPT` 的描述要求改成「截图先给结论：什么项目/软件的什么事，
+  谁回复/修复/关闭了它，有 issue/PR 编号就写编号；表情包/照片写画面和情绪；
+  不要写‘一张截图’‘代码修复’，不要描述排版」。视觉请求加 `temperature: 0.2`，
+  同一张图连跑三次都能稳定先写「DaanV2 … #765 修复/关闭了 … 参数类型错误」。
+- 实测同一张图：「DaanV2 关闭了 Minecraft 基岩版 tp/teleport 中 yaw/pitch
+  参数类型错误的 Issue」（60 字截断）；表情包、普通聊天截图各测一张，类别和描述正常。
+- 说明：这张图里没出现仓库名，所以「语言服务器扩展」仍要靠群记忆补；已手动修正
+  `memories.id=362`。
+
 ## 2026-11-27 · v0.77 群记忆摘要：保留项目/issue 主体和结论
 
 - 起因：19:42 深海渔民发的 Blockception `minecraft-bedrock-language-server` 的 tp/teleport
