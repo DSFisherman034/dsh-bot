@@ -41,6 +41,7 @@ async def one(h, path, cfg, sem):
             cfg.get("ai", "vision_model", fallback="qwen3.7-flash").strip(),
             limit=cfg.getint("ai", "vision_desc_chars", fallback=media.MAX_DESC),
             edge=cfg.getint("ai", "image_max_edge", fallback=media.DEFAULT_EDGE),
+            ocr_limit=cfg.getint("ai", "vision_ocr_chars", fallback=media.MAX_OCR),
         )
         return h, kind, desc
 

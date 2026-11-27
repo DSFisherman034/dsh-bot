@@ -2,6 +2,22 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-11-27 · v0.76 识图带 OCR：图里的文字缀在描述后面
+
+- 起因：用户要求 qwen 识图提示词加一条 OCR —— 图里的文字照抄下来，缀在描述后面。
+  以前只描述画面，截图里写了什么全靠模型总结，逐字内容进不来。
+- `media.ANALYZE_PROMPT` 从「类别/描述」两行改成「类别/描述/文字」三行；没文字写「无」。
+  `parse_analysis` 新增 `_OCR_RE`，输出 `描述｜文字：…`；描述仍截 `vision_desc_chars`（60），
+  OCR 单独截 `vision_ocr_chars`（新配置，默认 160，0 = 关闭）。
+  `_DESC_RE` 改成非贪婪 + lookahead，避免把 OCR 行吞进描述；描述为空时 `[ \t]*` 不跨行。
+- `analyze()` 加 `ocr_limit` 参数（`describe()` 同步），`max_tokens` 220 → 420（60 描述 + 160 OCR
+  要留够输出）；`main.describe_image` 和 `tools/classify_images.py` 透传配置项。
+- 验证：`reference/ocr_parse_check.py` 解析单测 10/10；真调 qwen 两张图——英文 iPhone 设置截图
+  OCR 抓到 160 字界面文本（总 213 字），自造中文会议纪要图 OCR 一字不差（105 字）。
+  `reference/warmup_image_check.py` 回归通过。
+- 影响：每条带图消息的 `[图:…|h=hash]` 变长（最多约 60 + 160 字），上下文/token 随之增加；
+  表情包描述里也会带 OCR 文字，`image_embed_text` 会把它一起算进向量（观察检索是否变差）。
+
 ## 2026-11-26 · v0.75.3 收消息不处理：回调名跟 botsns 对齐
 
 - 现象：17:34–17:39 群里几条消息 webhook 都 200、botsns 也打了「收到包」，

@@ -14,7 +14,8 @@
 
 设计：
 - 每张图按 sha256 去重，同一张图只下载、只描述一次，描述存 SQLite 复用。
-- 描述截断到 MAX_DESC 字，进上下文时用 `[图:描述|h=hash8]` 的短格式，省 token。
+- 描述截断到 MAX_DESC 字，图里文字 OCR 到 MAX_OCR 字并缀在后面（`描述｜文字：…`），
+  进上下文时用 `[图:描述|h=hash8]` 的短格式，省 token。
 - 图片文件落盘在 data.db 同级的 images/ 目录，文件名就是哈希。
 """
 
@@ -39,6 +40,8 @@ except Exception:  # pragma: no cover
 log = logging.getLogger("media")
 
 MAX_DESC = 60
+# 图里文字 OCR 后缀在描述后面，单独限长（0 = 不要求 OCR）；比描述长，截图才有用
+MAX_OCR = 160
 # 落盘保留原图，但超过这个大小就不描述了（QQ 侧也很少给这么大的）
 MAX_ORIGINAL_BYTES = 20 * 1024 * 1024
 # 送给模型/ACP 的上限：ACP 单行 JSON 太大 = dsh 直接崩，见模块注释
@@ -159,21 +162,31 @@ async def download(url: str, images_dir: Path, timeout: float = 15.0) -> tuple[s
 CATEGORIES = ("表情包", "截图", "广告", "照片", "其他")
 
 _KIND_RE = re.compile(r"类\s*别\s*[:：]\s*([^\s，,。；;、\n]{1,6})")
-_DESC_RE = re.compile(r"描\s*述\s*[:：]\s*([\s\S]*)")
+# 描述止步于「文字：」行，否则贪婪匹配会把 OCR 一起吞进描述；
+# 用 [ \t]* 而不是 \s*，描述为空时不能把换行吃掉、让 lookahead 失效
+_DESC_RE = re.compile(r"描\s*述\s*[:：][ \t]*([\s\S]*?)(?=\n\s*文\s*字\s*[:：]|\Z)")
+_OCR_RE = re.compile(r"文\s*字\s*[:：]\s*([\s\S]*)")
 
 ANALYZE_PROMPT = (
-    "先给这张图归类，再写一句描述。类别只能选一个：表情包 / 截图 / 广告 / 照片 / 其他。\n"
+    "先给这张图归类，再写一句描述，最后把图里能看清的文字照抄下来。"
+    "类别只能选一个：表情包 / 截图 / 广告 / 照片 / 其他。\n"
     "表情包＝梗图、表情、贴纸、卡通反应图，用来表达情绪；"
     "截图＝聊天记录、游戏画面、网页、软件界面、通知、报错；"
     "广告＝推广、二维码、商品图、活动海报；照片＝真实拍摄的人、物、景。\n"
-    "只输出两行，不要解释：\n"
+    "只输出三行，不要解释：\n"
     "类别：<一个词>\n"
     "描述：<不超过{limit}个字，写图里最显眼的内容>\n"
+    "文字：<照抄图里能看清的文字，保留原顺序，用空格隔开；没有文字就写「无」>\n"
 )
 
 
-def parse_analysis(text: str, limit: int = MAX_DESC) -> tuple[str, str]:
-    """从视觉模型回复里拆出 (类别, 描述)；类别不认识就按「其他」处理。"""
+def parse_analysis(text: str, limit: int = MAX_DESC,
+                   ocr_limit: int = MAX_OCR) -> tuple[str, str]:
+    """从视觉模型回复里拆出 (类别, 描述+OCR)；类别不认识就按「其他」处理。
+
+    描述仍截到 limit 字；OCR 单独截到 ocr_limit 字，缀在描述后面（`描述｜文字：…`）。
+    ocr_limit=0 表示不要求 OCR；模型没给「文字：」行时按无文字处理。
+    """
     raw = (text or "").strip()
     kind = ""
     m = _KIND_RE.search(raw)
@@ -186,18 +199,37 @@ def parse_analysis(text: str, limit: int = MAX_DESC) -> tuple[str, str]:
                 break
         else:
             kind = "其他"
+
+    m3 = _OCR_RE.search(raw)
     m2 = _DESC_RE.search(raw)
-    desc = (m2.group(1) if m2 else raw).strip()
+    if m2:
+        desc = m2.group(1)
+    else:
+        # 没有「描述：」行时退回整段，但要切掉 OCR 行和类别行，
+        # 别把同一段文字抄两遍、也别把「类别：截图」当描述
+        desc = raw[:m3.start()] if m3 else raw
+        desc = re.sub(r"^类\s*别\s*[:：][^\n]*\n?", "", desc, count=1)
     desc = " ".join(desc.split())[:limit]
+
+    ocr = ""
+    if m3 and ocr_limit > 0:
+        ocr = " ".join(m3.group(1).split())
+        if ocr.strip("：: ") in ("无", "無", "没有", "none", "None", "N/A", "n/a", "暂无"):
+            ocr = ""
+        ocr = ocr[:ocr_limit]
+    if ocr:
+        desc = f"{desc}｜文字：{ocr}" if desc else f"文字：{ocr}"
     return kind, desc
 
 
 async def analyze(path: Path, base_url: str, api_key: str, model: str,
-                  limit: int = MAX_DESC, edge: int = DEFAULT_EDGE) -> tuple[str, str]:
-    """看一张图，返回 (类别, 描述)。失败返回 ("其他", "")。
+                  limit: int = MAX_DESC, edge: int = DEFAULT_EDGE,
+                  ocr_limit: int = MAX_OCR) -> tuple[str, str]:
+    """看一张图，返回 (类别, 描述+OCR)。失败返回 ("其他", "")。
 
     类别：表情包 / 截图 / 广告 / 照片 / 其他。只有"表情包"会进图库，
     其余（游戏截图、广告、照片）只存文件与描述给当轮上下文用。
+    OCR 文字缀在描述后面（见 parse_analysis），截图才有内容。
     先 prepare 成小块再上传；关掉 enable_thinking 后同图从 ~12s 降到 ~1s。
     """
     got = prepare(path, edge=edge)
@@ -217,7 +249,7 @@ async def analyze(path: Path, base_url: str, api_key: str, model: str,
                 {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
             ],
         }],
-        "max_tokens": 220,
+        "max_tokens": 420,
     }
 
     # 阿里云/Qwen 兼容端点认 enable_thinking；别的端点不认就退回去重试一次
@@ -234,7 +266,7 @@ async def analyze(path: Path, base_url: str, api_key: str, model: str,
                     raise httpx.HTTPStatusError("bad status", request=resp.request, response=resp)
                 msg = resp.json()["choices"][0]["message"]
                 text = msg.get("content") or msg.get("reasoning_content") or ""
-            kind, desc = parse_analysis(text, limit)
+            kind, desc = parse_analysis(text, limit, ocr_limit)
             log.info("图片类别=%s 描述=%s", kind, desc[:30])
             return kind, desc
         except Exception as exc:
@@ -243,9 +275,11 @@ async def analyze(path: Path, base_url: str, api_key: str, model: str,
 
 
 async def describe(path: Path, base_url: str, api_key: str, model: str,
-                   limit: int = MAX_DESC, edge: int = DEFAULT_EDGE) -> str:
+                   limit: int = MAX_DESC, edge: int = DEFAULT_EDGE,
+                   ocr_limit: int = MAX_OCR) -> str:
     """只要描述（兼容旧调用）；分类走 analyze()。"""
-    _kind, desc = await analyze(path, base_url, api_key, model, limit=limit, edge=edge)
+    _kind, desc = await analyze(path, base_url, api_key, model, limit=limit,
+                                edge=edge, ocr_limit=ocr_limit)
     return desc
 
 
