@@ -1907,6 +1907,26 @@ async def main():
     SEQ_REPLAY = SeqReplay(CLIENT.public)
     log.info("40054005 同 seq 重试已就绪")
 
+    # 把 QQ 接口 4xx 的 trace_id 记下来：40054005 要找平台排查，只有 msg_id 不够，
+    # 腾讯那边认的是 trace_id（响应头 X-Tps-Trace-Id / body 里的 trace_id）。
+    async def _log_qq_trace(resp):
+        try:
+            if resp.status_code < 400 or "/messages" not in str(resp.request.url):
+                return
+            tid = (resp.headers.get("X-Tps-Trace-Id")
+                   or resp.headers.get("x-tps-trace-id") or "-")
+            body = (resp.content or b"")[:300].decode("utf-8", "replace")
+            log.warning("QQ接口%d trace=%s %s body=%s", resp.status_code, tid,
+                        str(resp.request.url).split("/v2/")[-1][:48], body)
+        except Exception:
+            log.warning("记录 QQ trace 失败", exc_info=True)
+
+    try:
+        CLIENT.public.qqapi.event_hooks["response"].append(_log_qq_trace)
+        log.info("QQ 接口 trace 记录已挂上")
+    except Exception:
+        log.warning("挂 trace 记录失败", exc_info=True)
+
     send_token = CONFIG.get("send", "token", fallback="").strip()
 
     @CLIENT.app.app.post("/send")
