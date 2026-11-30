@@ -40,7 +40,7 @@ import rawhook  # noqa: E402
 from dshbridge import DshBridge  # noqa: E402
 from memory import Memory  # noqa: E402
 from seqretry import SeqReplay  # noqa: E402
-from textfix import strip_meta_leak, strip_sources  # noqa: E402
+from textfix import strip_cjk_ascii_spaces, strip_meta_leak, strip_sources  # noqa: E402
 
 BASE_DIR = Path(__file__).resolve().parent
 IMAGES_DIR = BASE_DIR / "images"
@@ -756,6 +756,7 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
     text, had_src = strip_sources(text)   # 2026-11-03 群聊不带搜索来源/链接
     if had_src:
         log.info("剥掉搜索来源 group=%s: %r", group[:8], (text or "")[:60])
+    text = strip_cjk_ascii_spaces(text)   # 2026-11-30 中文和英文/数字之间不留空格
     text, colors = markup.normalize_colors(text)
     if colors:
         log.debug("彩色字 %d 处 group=%s", colors, group[:8])
@@ -878,6 +879,7 @@ async def send_dc_text(openid: str, text: str) -> str:
 
     返回实际发出去的文字（已规范化），调用方拿去记上下文。
     """
+    text = strip_cjk_ascii_spaces(text)   # 2026-11-30 中文和英文/数字之间不留空格
     text, colors = markup.normalize_colors(text)
     if colors:
         try:
@@ -1209,26 +1211,23 @@ def weight_hint(group: str, fresh=None) -> str:
 def bubble_hint(group: str) -> str:
     """防止永远只发一条：最近连续单条就推一把，最近拆太多就收一收。"""
     if not group_allows_proactive(group):
-        return "本群只能被动回复：只输出一条，不要写 <🦄发送>，也不要分条。"
+        return ""   # 由 build_dsh_prompt 的 mode_block 统一说一句
     hist = LAST_BUBBLES.get(group, [])[-4:]
     if len(hist) >= 4 and all(n <= 1 for n in hist):
         return "你最近四条都是一条，这轮如果能自然分成「反应 + 补充」，就用 <🦄发送> 分两条；别硬拆。"
     if sum(1 for n in hist if n >= 2) >= 3:
         return "你最近分条有点多，这轮能一条说完就一条。"
-    return "普通闲聊大约一半适合分两条；这轮看情况，别硬拆。"
+    return "分条：这轮看情况，别硬拆。"
 
 
 def image_hint(group: str) -> str:
-    """把配图比例往 1/3 左右推：太久没配就提醒，太密就压。"""
+    """只在配图节奏需要纠偏时给一句；「大约每 3 条」的规则在 AGENTS.md。"""
     hist = LAST_IMAGES.get(group, [])[-4:]
     if len(hist) >= 4 and sum(hist) == 0:
-        return ("你最近四条都没配图，这轮如果图能加分，就配一张"
-                "（[[img-search:当下的情绪或场景]]）；别硬配。"
-                "配图前想一下场合：嘲讽/互损的图别用在严肃、安慰或自己被调侃的时候。")
+        return "配图：最近四条都没配图，这轮有合适的可以配一张；别硬配。"
     if sum(hist[-3:]) >= 2:
-        return "你最近配图有点多，这轮别配，先说话。"
-    return ("大约每 3 条回复可以配一张图；有合适的就配，没有别硬找。"
-            "配图前想一下场合：嘲讽/互损的图别用在严肃、安慰或自己被调侃的时候。")
+        return "配图：最近配得有点多，这轮别配。"
+    return ""
 
 
 def recent_images(group: str, keep: int = 8) -> list:
@@ -1265,10 +1264,7 @@ def image_library_hint(group: str = "") -> str:
     n = MEMORY.curated_image_count()
     if not n:
         return ""
-    return (f"图库：{n} 张大肥鱼表情包（情绪、日常、吐槽都有）。想配图就写 "
-            "[[img-search:你自己的一句话]]——描述眼前这件事或这个情绪，别写图片名、"
-            "也别猜哈希；系统会按语义从全库检索最像的一张，没有合适的就不发。"
-            "写得越像眼前这事，检索越准。")
+    return f"图库 {n} 张；想配图就写 [[img-search:一句话]]，没合适的就不发。"
 
 
 OTHER_GROUP_HINTS = ("另一个群", "其他群", "别的群", "那个群", "新群", "二群",
@@ -1377,35 +1373,27 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
             "群内记忆（之前发生的事，参考就好，不要主动复述）：\n"
             + "\n".join(mem_lines) + "\n\n"
         )
-    if group_allows_proactive(group):
-        split_line = (
-            "只输出要发到群里的话本身；默认一条，想在自然停顿处分条就写 <🦄发送>；"
-            "决定不说话就只输出 SKIP。\n"
-        )
-    else:
-        split_line = (
-            "只输出要发到群里的话本身；本群只能被动回复，只发一条，"
-            "不要写 <🦄发送>，不要分条；决定不说话就只输出 SKIP。\n"
-        )
-    tail = (
-        split_line
-        + "想让句中几个字换个颜色，写成 $\\textcolor{#RRGGBB}{那几个字}$"
-        "（QQ markdown 的 LaTeX 扩展，例如 $\\textcolor{#FF0000}{大肥鱼}$）；"
-        "一条最多一处、只染几个字，普通聊天不用，别整句上色。\n"
-        + "想附带一张表情包，就另起一行写 [[img-search:一句话]]——描述眼前这件事或这个情绪"
-        "（例如 [[img-search:被夸了有点飘]]、[[img-search:困得睁不开眼]]、[[img-search:他说了个离谱的]]），"
-        "系统会去图库里按语义搜最像的一张；找不到就不发图，别编哈希、也别写图片名。"
-        "这不是外部工具，不需要审批，也不要说“我没有搜索工具”。\n"
-        "用户说「错误发图」或解释某张图的用法时，"
-        "可以另起一行写 [[img-scope:图的一句话描述|适用范围]] 更新图库，这条不会发出去。"
-    )
-    lib = image_library_hint(group)
-    lib_block = (lib + "\n\n") if lib else ""
-    return (
-        f"{now_line}{sum_block}{mem_block}{head}\n\n{cross_block}{cut_block}{instruction}\n\n"
-        f"{weight_hint(group, fresh)}\n\n{meme_budget_hint(group)}\n\n"
-        f"{bubble_hint(group)}\n\n{image_hint(group)}\n\n{lib_block}{tail}"
-    )
+    # 只保留每轮会变的东西。固定的输出格式/彩色字/表情包玩法在 agent/AGENTS.md，
+    # 不再每轮重发一遍（2026-11-30 用户：随消息发的提示词太长）。
+    mode_block = ""
+    if not group_allows_proactive(group):
+        mode_block = "本群只能被动回复：只发一条，不要分条。"
+    blocks = [
+        now_line,
+        sum_block,
+        mem_block,
+        head,
+        cross_block,
+        cut_block,
+        instruction,
+        weight_hint(group, fresh),
+        meme_budget_hint(group),
+        bubble_hint(group),
+        image_hint(group),
+        image_library_hint(group),
+        mode_block,
+    ]
+    return "\n\n".join(b.strip("\n") for b in blocks if b and b.strip()) + "\n"
 
 
 def collect_prompt_images(fresh) -> list[tuple[str, bytes]]:

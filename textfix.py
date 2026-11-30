@@ -76,6 +76,29 @@ def strip_meta_leak(text: str) -> tuple[str, bool]:
     return (out or text), True
 
 
+# ---------------- 中文和英文/数字之间的空格 ----------------
+
+# 用户 2026-11-30 定：中文和字母/数字之间不要空格。
+# 「今天吃了 66 碗白饭」→「今天吃了66碗白饭」；「svg 我倒会写」→「svg我倒会写」。
+# 英文单词之间、数字之间的空格不动（「GPT Image 2.6」保持原样）。
+_CJK = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_ALNUM = r"A-Za-z0-9"
+_CJK_ASCII_SPACE = re.compile(
+    rf"(?<=[{_CJK}])[ \t\u3000]+(?=[{_ALNUM}])"
+    rf"|(?<=[{_ALNUM}])[ \t\u3000]+(?=[{_CJK}])"
+)
+
+
+def strip_cjk_ascii_spaces(text: str) -> str:
+    """去掉中文与英文/数字之间的空格；``` 代码块里不动。"""
+    if not text:
+        return text
+    parts = text.split("```")
+    for i in range(0, len(parts), 2):   # 偶数段 = 代码块外
+        parts[i] = _CJK_ASCII_SPACE.sub("", parts[i])
+    return "```".join(parts)
+
+
 # ---------------- 搜索来源 ----------------
 
 # 链接文字本身就是出处的，整段删；域名形式的也删。
