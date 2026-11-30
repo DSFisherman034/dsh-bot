@@ -171,6 +171,12 @@ async def generate(desc: str, cfg, ai_base_url: str, ai_api_key: str,
             try:
                 refs.append({"type": "image_url", "image_url": {"url": _data_url(ref)}})
                 used_ref = True
+                # 生图侧只做「注意参考图角色、别复刻设定图」的通用提醒；
+                # 具体画什么由模型那一句话决定，不在这里写死风格/构图。
+                prompt += (
+                    "\n参考图只是大肥鱼的角色设定，不要复刻设定图的排版、文字或多视图；"
+                    "画成一张独立的新图，重点表现提示词里那个独特的点，并保持角色特征。"
+                )
                 log.info("生图带大肥鱼参考图：%s", ref)
             except Exception:
                 log.warning("读参考图失败，纯文生图：%s", ref, exc_info=True)
