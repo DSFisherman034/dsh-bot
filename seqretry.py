@@ -54,14 +54,21 @@ class SeqReplay:
             self._last[group_openid] = (msg_id, seq)
         return msg_id, seq
 
-    def _seq_of(self, msg_id, group_openid):
+    def _seq_of(self, msg_id, group_openid=None):
+        # botsns 新版 get_seq_of_an_id(msg_id) 不再收 group_openid；
+        # media.upload_and_send 还会把群传进来，用来做同 seq 重放。
+        if group_openid is None:
+            for g, pair in self._last.items():
+                if pair[0] == msg_id:
+                    group_openid = g
+                    break
         pin = self._pin.pop(group_openid, None) if group_openid else None
         if pin and pin[0] == msg_id:
             log.info("同 seq 重放（仅@群）：群 %s msg_id=%s seq=%s",
                      group_openid[:8], msg_id[:24], pin[1])
             return pin[1]
 
-        seq = self._orig_seq_of(msg_id, group_openid)
+        seq = self._orig_seq_of(msg_id)
         if group_openid and msg_id and seq is not None:
             self._last[group_openid] = (msg_id, seq)
         return seq

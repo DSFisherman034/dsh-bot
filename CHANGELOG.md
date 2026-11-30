@@ -2,6 +2,19 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-12-01 · v0.83.6 修生图发送：get_seq_of_an_id 签名
+
+- 00:32「绿毛大肥鱼」：生图成功（1.49MB），压缩到 168KB，QQ 上传 200，
+  但发消息前 `media.upload_and_send` 抛：
+  `TypeError: Public.get_seq_of_an_id() takes 2 positional arguments but 3 were given`。
+- 原因：botsns 新版把 `get_seq_of_an_id` 改成只收 `msg_id`，不再收 `group_openid`；
+  `seqretry.py` 的包装器还按旧签名 `_orig_seq_of(msg_id, group_openid)` 调。
+- 修法：`_seq_of(msg_id, group_openid=None)`——原函数只传 `msg_id`；
+  群从调用参数补，没传就按 `_last` 里的 msg_id 反查，保留同 seq 重放。
+- 验证：假 Public 单测两种调用（botsns 1 参 / media 2 参）都过；绿毛图已手动补发
+  （168KB，上传 3.21s + 发送 1.0s，00:39:31 进群）。
+- 这次把 v0.83.5 的「一句话独特点」提示词一起部署。
+
 ## 2026-12-01 · v0.83.5 生图提示词改成「一句话独特点」
 
 - 用户反馈 v0.83.4 太专：只覆盖「尾巴打结」，换个要求又不行；而且让模型写全身/构图/背景太重。
