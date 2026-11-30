@@ -33,11 +33,8 @@ GEN_REQUEST_RE = re.compile(
 # 描述里直接点名的，不用再花一次 qwen 调用。
 DAFEIYU_WORDS = ("大肥鱼", "小鲸鱼", "鲸鱼娘", "鱼娘", "蓝白鲸鱼")
 
-# 参考图缺失时，用一句话把角色外观喂给生图模型。
-DAFEIYU_LOOK = (
-    "角色外观：蓝白配色、圆滚滚的鲸鱼娘，蓝色长发、鲸鱼尾巴、头顶呆毛，"
-    "常端着一碗白米饭。"
-)
+# 参考图缺失时只记日志，不再用写死的角色外观补提示词：
+# 大肥鱼的长相/配色/服装以参考图为准，生图描述由模型自己写（2026-12-01 用户定）。
 
 _MIME_EXT = {
     "image/png": ".png",
@@ -174,13 +171,11 @@ async def generate(desc: str, cfg, ai_base_url: str, ai_api_key: str,
             try:
                 refs.append({"type": "image_url", "image_url": {"url": _data_url(ref)}})
                 used_ref = True
-                prompt += "\n保持参考图里这个角色的外观。"
                 log.info("生图带大肥鱼参考图：%s", ref)
             except Exception:
                 log.warning("读参考图失败，纯文生图：%s", ref, exc_info=True)
         else:
-            log.warning("这是大肥鱼生图，但参考图不存在：%s（先纯文生图）", ref)
-            prompt += "\n" + DAFEIYU_LOOK
+            log.warning("这是大肥鱼生图，但参考图不存在：%s（纯文生图，不补写死的外观）", ref)
 
     payload = {
         "model": (cfg.get("imagegen", "model",
