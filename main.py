@@ -51,7 +51,9 @@ IMG_MARKER = re.compile(r"\[\[img:([^\[\]\n]{1,60})\]\]")
 IMG_SEARCH_RE = re.compile(r"\[\[img-search:([^\[\]\n]{1,80})\]\]")
 IMG_SCOPE_RE = re.compile(r"\[\[img-scope:([^\[\]\n|]{1,60})\|([^\[\]\n]{1,120})\]\]")
 # [[img-gen:画面描述]] 可选生图；一条回复只用第一个
-IMG_GEN_RE = re.compile(r"\[\[img-gen:([^\[\]\n]{1,300})\]\]")
+IMG_GEN_RE = re.compile(r"\[\[img-gen[:：]([^\[\]\n]{1,300})\]\]")
+# 模型写坏了（没闭合/太长/带括号）也不能把标记漏进群
+IMG_GEN_LEFTOVER = re.compile(r"\[\[img-gen[:：][^\n]*")
 IMG_HASH_RE = re.compile(r"h=([0-9a-f]{8})")
 # 判断"是不是在叫我"用；不含单字"鱼"，避免把"吃鱼"当成叫我
 ADDRESS_NAMES = ("DSH", "大肥鱼", "小鲸鱼")
@@ -831,7 +833,8 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
     gen_prompts = IMG_GEN_RE.findall(text or "")
     if gen_prompts:
         log.info("模型请求生图 %d 个：%r", len(gen_prompts), gen_prompts[:1])
-    text = IMG_GEN_RE.sub("", text or "").strip()
+    text = IMG_GEN_RE.sub("", text or "")
+    text = IMG_GEN_LEFTOVER.sub("", text).strip()
     if not group_allows_proactive(group):
         # 这类群不允许主动消息：即使模型写了标记，也合并成一条，别拆
         text = text.replace("<🦄发送>", " ").replace("🦄发送", " ")
