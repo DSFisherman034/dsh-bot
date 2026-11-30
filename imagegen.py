@@ -2,8 +2,9 @@
 
 用户 2026-11-30 定：
 - 只在对方明确要求画图/生图时才调用，平时不主动生（一张约 1/3 元）。
-- 生图前先用 qwen3.7-flash 判断画面是否涉及「大肥鱼/小鲸鱼」这个角色；
-  是的话带参考图 `/home/dsfisherman/dsh/参考图.png`（现在可能还没上传，缺图就纯文生图）。
+- 生图前先用 qwen3.7-flash 做语义路由：结合最近对话判断这张图是不是「大肥鱼/小鲸鱼」。
+  是的话带参考图 `/home/dsfisherman/dsh/参考图.png`，提示词里固定写「画大肥鱼」，
+  模型只给这次的一句话差异点（换绿毛、单脚站立），角色外观以参考图为准。
 - 价格原因不写进给模型的提示词，这里也不在 prompt 里提钱。
 
 模块保持无全局状态，方便脱离 main.py 单测。
@@ -30,10 +31,7 @@ GEN_REQUEST_RE = re.compile(
     r"|(?:生成|做|整|弄|搞|画)(?:一|个|张)?(?:大肥鱼|小鲸鱼|鲸鱼娘|表情包|头像|壁纸|插画|海报)"
 )
 
-# 描述里直接点名的，不用再花一次 qwen 调用。
-DAFEIYU_WORDS = ("大肥鱼", "小鲸鱼", "鲸鱼娘", "鱼娘", "蓝白鲸鱼")
-
-# 参考图缺失时只记日志，不再用写死的角色外观补提示词：
+# 参考图缺失时只记日志，不用写死的角色外观补提示词：
 # 大肥鱼的长相/配色/服装以参考图为准，生图描述由模型自己写（2026-12-01 用户定）。
 
 _MIME_EXT = {
@@ -52,8 +50,22 @@ def explicit_request(text: str) -> bool:
     return bool(GEN_REQUEST_RE.search(text))
 
 
-def looks_dafeiyu(desc: str) -> bool:
-    return any(w in (desc or "") for w in DAFEIYU_WORDS)
+def build_prompt(desc: str, related: bool, has_ref: bool) -> str:
+    """拼最终生图提示词。
+
+    涉及大肥鱼时固定告诉生图模型「画大肥鱼」，模型只给这次的一句话差异点
+    （换绿毛、单脚站立）；不把发色/服装/风格/构图写死在这里。
+    """
+    desc = (desc or "").strip()
+    if not related:
+        return desc
+    prompt = "画大肥鱼。" + desc
+    if has_ref:
+        prompt += (
+            "\n参考图是大肥鱼的角色设定，按上面的差异点改，不要复刻设定图的排版、文字或多视图；"
+            "画成一张独立的新图。"
+        )
+    return prompt
 
 
 def load_api_key(cfg) -> str:
@@ -88,23 +100,27 @@ def _data_url(path: Path) -> str:
     return f"data:{mime};base64,{data}"
 
 
-async def is_dafeiyu(desc: str, base_url: str, api_key: str, model: str) -> bool:
-    """问 qwen3.7-flash：这段画面是不是要画大肥鱼/小鲸鱼这个角色。
+async def is_dafeiyu(desc: str, context: str, base_url: str, api_key: str,
+                     model: str) -> bool:
+    """问 qwen3.7-flash：结合最近对话，这次要画的是不是大肥鱼/小鲸鱼。
 
+    只看描述不够：模型可能只写「换绿毛」「单脚站立」这种一句话差异点，
+    所以把最近几条对话一起给它做语义判断，不做关键词匹配。
     失败按「不是」处理（不带参考图也要能画，别把整个生图卡死）。
     只输出 YES/NO，enable_thinking=false 省钱也省延迟。
     """
-    if looks_dafeiyu(desc):
-        return True
     if not base_url or not api_key:
         return False
     system = "你只做画面分类，只输出 YES 或 NO，不解释。"
     user = (
-        "下面是一段生图描述。判断它要画的是不是「大肥鱼/小鲸鱼」这个角色本身：\n"
-        "蓝白配色、圆滚滚的鲸鱼娘，蓝色长发、鲸鱼尾巴、头顶呆毛，常端着白米饭。\n"
-        "只是普通鱼、鲸鱼、海鲜、水族箱、鱼形玩偶，不算。\n"
-        "只输出 YES 或 NO。\n\n"
-        "描述：" + (desc or "")
+        "下面是群里最近的对话，以及这次要画的图。判断这张图是不是要画"
+        "「大肥鱼/小鲸鱼」这个角色：\n"
+        "- 她是一个蓝白配色、圆滚滚的鲸鱼娘，蓝色长发、鲸鱼尾巴、头顶呆毛；\n"
+        "- 画她本人、她的动作/表情/换装/改色，都算；\n"
+        "- 只是普通鱼、鲸鱼、海鲜、水族箱、鱼形玩偶，或者画的是别的东西，不算。\n"
+        "先看「这次的图」，再结合对话判断它在说谁；拿不准就 NO。只输出 YES 或 NO。\n\n"
+        "最近的对话：\n" + ((context or "").strip()[-1500:] or "（无）") + "\n\n"
+        "这次的图：" + (desc or "")
     )
     payload = {
         "model": model,
@@ -149,7 +165,7 @@ def parse_image_payload(payload: dict) -> tuple[bytes | None, str, str | None, f
 
 
 async def generate(desc: str, cfg, ai_base_url: str, ai_api_key: str,
-                   ai_model: str) -> dict:
+                   ai_model: str, context: str = "") -> dict:
     """走 OpenRouter /images 生图。
 
     返回 {data, mime, related, used_ref, cost}；失败抛异常。
@@ -162,27 +178,21 @@ async def generate(desc: str, cfg, ai_base_url: str, ai_api_key: str,
     if not prompt:
         raise RuntimeError("生图描述为空")
 
-    related = await is_dafeiyu(prompt, ai_base_url, ai_api_key, ai_model)
+    related = await is_dafeiyu(prompt, context, ai_base_url, ai_api_key, ai_model)
     refs = []
     used_ref = False
     ref = ref_path(cfg)
-    if related:
-        if ref and ref.exists():
-            try:
-                refs.append({"type": "image_url", "image_url": {"url": _data_url(ref)}})
-                used_ref = True
-                # 生图侧只做「注意参考图角色、别复刻设定图」的通用提醒；
-                # 具体画什么由模型那一句话决定，不在这里写死风格/构图。
-                prompt += (
-                    "\n参考图只是大肥鱼的角色设定，不要复刻设定图的排版、文字或多视图；"
-                    "画成一张独立的新图，重点表现提示词里那个独特的点；"
-                    "除提示词明确要求改变的部分外，保持角色特征。"
-                )
-                log.info("生图带大肥鱼参考图：%s", ref)
-            except Exception:
-                log.warning("读参考图失败，纯文生图：%s", ref, exc_info=True)
-        else:
-            log.warning("这是大肥鱼生图，但参考图不存在：%s（纯文生图，不补写死的外观）", ref)
+    if related and ref and ref.exists():
+        try:
+            refs.append({"type": "image_url", "image_url": {"url": _data_url(ref)}})
+            used_ref = True
+            log.info("生图带大肥鱼参考图：%s", ref)
+        except Exception:
+            log.warning("读参考图失败，纯文生图：%s", ref, exc_info=True)
+    elif related:
+        log.warning("这是大肥鱼生图，但参考图不存在：%s（纯文生图，不补写死的外观）", ref)
+
+    prompt = build_prompt(prompt, related, used_ref)
 
     payload = {
         "model": (cfg.get("imagegen", "model",

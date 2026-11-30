@@ -758,14 +758,12 @@ async def _send_part(group, part, msg_id, quote, use_md):
             await CLIENT.group.send_message(group, part, msg_id=msg_id)
 
 
-def _recent_gen_request(group) -> bool:
-    """最近 5 分钟里有没有人明确要求画图。生图前的一道硬闸，防模型自己起意。"""
+def _recent_gen_rows(group):
+    """最近 5 分钟的消息；生图闸门和 qwen 语义路由共用。"""
     try:
-        rows = MEMORY.recent_messages(group, minutes=5, limit=8)
+        return MEMORY.recent_messages(group, minutes=5, limit=8)
     except Exception:
-        return False
-    text = " ".join((c or "") for _a, c, _ts, b in rows if not b)
-    return imagegen.explicit_request(text)
+        return []
 
 
 async def _send_generated(group, prompt, msg_id) -> bool:
@@ -779,7 +777,9 @@ async def _send_generated(group, prompt, msg_id) -> bool:
         log.info("生图间隔不足（还剩 %.0f 秒），丢弃 group=%s: %r",
                  gap - (time.time() - last), group[:8], prompt[:40])
         return False
-    if not _recent_gen_request(group):
+    rows = _recent_gen_rows(group)
+    recent = " ".join((c or "") for _a, c, _ts, b in rows if not b)
+    if not imagegen.explicit_request(recent):
         log.info("没找到明确的生图请求，丢弃 group=%s: %r", group[:8], prompt[:40])
         return False
     try:
@@ -788,6 +788,7 @@ async def _send_generated(group, prompt, msg_id) -> bool:
             CONFIG.get("ai", "base_url", fallback="").strip(),
             CONFIG.get("ai", "api_key", fallback="").strip(),
             CONFIG.get("ai", "vision_model", fallback="qwen3.7-flash").strip(),
+            context=recent,
         )
         raw = got["data"]
         mime = got.get("mime") or "image/png"
