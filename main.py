@@ -848,12 +848,14 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
     sent_count = 0
     sent_image = False
     gen_ok = False
+    stopped = False
     async with lock:
         for i, part in enumerate(bubbles):
             cont, new_cursor = await _confirm_continue(group, since_id, bubbles[i:], sent_count)
             if not cont:
                 LAST_CUT[group] = (sent_count, len(bubbles))
                 log.info("二次确认 STOP，剩余 %d 条不发 group=%s", len(bubbles) - i, group[:8])
+                stopped = True
                 break
             if new_cursor is not None:
                 since_id = new_cursor
@@ -919,9 +921,11 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
                 if permanent:
                     MEMORY.set_group_flag(group, "proactive_ok", False)
                     log.warning("这个群发不进去，关掉主动发言 group=%s", group[:8])
+                stopped = True
                 break
             except Exception:
                 log.exception("发送失败 group=%s", group[:8])
+                stopped = True
                 break
             if i + 1 < len(bubbles):
                 # 补一句的节奏：短句抢着发，长句稍顿一下
@@ -929,10 +933,12 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
                 gap = min(3.0, gap)
                 log.debug("气泡间隔 %.2fs group=%s", gap, group[:8])
                 await asyncio.sleep(gap)
-        if gen_prompts:
+        if gen_prompts and not stopped:
             gen_ok = await _send_generated(group, gen_prompts[0], msg_id)
             if gen_ok:
                 sent_image = True
+        elif gen_prompts:
+            log.info("发送被中断，生图不跑了 group=%s: %r", group[:8], gen_prompts[0][:40])
     if sent_count or gen_ok:
         hist = LAST_BUBBLES.setdefault(group, [])
         hist.append(sent_count)
@@ -954,6 +960,12 @@ async def send_dc_text(openid: str, text: str) -> str:
 
     返回实际发出去的文字（已规范化），调用方拿去记上下文。
     """
+    if IMG_GEN_RE.search(text or ""):
+        log.info("私信暂不支持生图，已忽略 [[img-gen:]] 标记")
+    text = IMG_GEN_RE.sub("", text or "")
+    text = IMG_GEN_LEFTOVER.sub("", text).strip()
+    if not text:
+        return ""
     text = strip_cjk_ascii_spaces(text)   # 2026-11-30 中文和英文/数字之间不留空格
     text, colors = markup.normalize_colors(text)
     if colors:
