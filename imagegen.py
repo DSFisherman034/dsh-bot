@@ -175,7 +175,8 @@ async def generate(desc: str, cfg, ai_base_url: str, ai_api_key: str,
                 # 具体画什么由模型那一句话决定，不在这里写死风格/构图。
                 prompt += (
                     "\n参考图只是大肥鱼的角色设定，不要复刻设定图的排版、文字或多视图；"
-                    "画成一张独立的新图，重点表现提示词里那个独特的点，并保持角色特征。"
+                    "画成一张独立的新图，重点表现提示词里那个独特的点；"
+                    "除提示词明确要求改变的部分外，保持角色特征。"
                 )
                 log.info("生图带大肥鱼参考图：%s", ref)
             except Exception:
@@ -207,6 +208,7 @@ async def generate(desc: str, cfg, ai_base_url: str, ai_api_key: str,
         if resp.status_code != 200:
             raise RuntimeError(f"OpenRouter HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()
+        usage = body.get("usage") or {}
         data, mime, img_url, cost = parse_image_payload(body)
         if not data and img_url:
             got = await http.get(img_url, timeout=60.0)
@@ -216,17 +218,21 @@ async def generate(desc: str, cfg, ai_base_url: str, ai_api_key: str,
         if not data:
             raise RuntimeError("OpenRouter 没返回图片：" + str(body)[:300])
     if cost is None:
-        log.info("生图完成 mime=%s bytes=%d related=%s ref=%s",
-                 mime, len(data), related, used_ref)
+        log.info("生图完成 mime=%s bytes=%d related=%s ref=%s tokens=%s/%s",
+                 mime, len(data), related, used_ref,
+                 usage.get("prompt_tokens"), usage.get("completion_tokens"))
     else:
-        log.info("生图完成 mime=%s bytes=%d related=%s ref=%s cost=$%.4f",
-                 mime, len(data), related, used_ref, float(cost))
+        log.info("生图完成 mime=%s bytes=%d related=%s ref=%s tokens=%s/%s cost=$%.4f",
+                 mime, len(data), related, used_ref,
+                 usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                 float(cost))
     return {
         "data": data,
         "mime": mime,
         "related": related,
         "used_ref": used_ref,
         "cost": cost,
+        "usage": usage,
     }
 
 

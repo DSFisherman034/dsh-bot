@@ -2,6 +2,21 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-12-01 · v0.83.7 生图：改色写「换成」+ quality 降到 medium
+
+- 绿毛图只加一撮的链路还原：模型写「蓝白小鲸鱼…头顶和尾巴长着绿色的毛」，
+  生图侧又追加「保持参考图里这个角色的外观」；两句都在保蓝发，只有「长着绿毛」是加法。
+- `agent/AGENTS.md`：改发色/服装/配件必须写「把…换成…」，不要写「…长着…」；
+  一句话独特点里写清改什么。例：要绿毛就写「把蓝色头发全部换成绿色」。
+- `imagegen.py`：参考图提醒改成「除提示词明确要求改变的部分外，保持角色特征」，
+  不再无脑保外观。
+- 成本：`output_image` 按 token 计费（$30/1M tokens），不是按文件大小；
+  这个模型 endpoint 不支持 `resolution`/`size`，能调的是 `quality`（low/medium/high/xhigh/max）
+  和 `aspect_ratio`。`config.ini` 的 `quality` 从 `auto` 改成 `medium`；
+  日志加 `prompt_tokens/completion_tokens`，下次能看实际 token。
+- 本地 JPEG 压缩只解决 QQ 上传超时，不省 OpenRouter 的钱。
+- 按用户要求，本轮不做任何生图测试。
+
 ## 2026-12-01 · v0.83.6 修生图发送：get_seq_of_an_id 签名
 
 - 00:32「绿毛大肥鱼」：生图成功（1.49MB），压缩到 168KB，QQ 上传 200，
