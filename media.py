@@ -23,6 +23,7 @@ import base64
 import hashlib
 import io
 import shutil
+import asyncio
 import json
 import logging
 import math
@@ -370,13 +371,24 @@ async def upload_and_send(client, group: str, path: Path, msg_id: str | None = N
             image_url = f"{base_url.rstrip('/')}/{path.name}"
             log.info("发图 URL: %r (base=%r)", image_url, base_url)
             async with httpx.AsyncClient(timeout=60.0) as http:
-                up = await http.post(
-                    f"{public.qqapi.base_url}/v2/groups/{group}/files",
-                    headers=headers,
-                    json={"file_type": 1, "url": image_url, "srv_send_msg": False},
-                )
-                if up.status_code != 200:
+                # QQ 抓公网图有约 10 秒超时（40034003 富媒体文件上传超时）。
+                # 图大时偶尔刚好卡在边缘，超时了再给一次机会；此时还没消耗 msg_seq，重试安全。
+                up = None
+                for attempt in range(2):
+                    up = await http.post(
+                        f"{public.qqapi.base_url}/v2/groups/{group}/files",
+                        headers=headers,
+                        json={"file_type": 1, "url": image_url, "srv_send_msg": False},
+                    )
+                    if up.status_code == 200:
+                        break
+                    if attempt == 0 and "40034003" in up.text:
+                        log.warning("上传超时，2 秒后重试一次：%s", up.text[:160])
+                        await asyncio.sleep(2.0)
+                        continue
                     log.warning("上传失败 %s: %s", up.status_code, up.text[:300])
+                    return False
+                if up is None or up.status_code != 200:
                     return False
                 info = up.json()
                 file_info = info.get("file_info")

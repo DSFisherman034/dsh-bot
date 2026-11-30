@@ -71,6 +71,9 @@ model = openai/gpt-image-2.6-sunburst
 key_file = /home/dsfisherman/dsh/secrets/openrouter.env   ; OPENROUTER_API_KEY=…
 ref_image = /home/dsfisherman/dsh/参考图.png     ; 大肥鱼角色参考图，没有就纯文生图
 min_interval = 120                              ; 同一群两次生图最小间隔（秒）
+chat_max_bytes = 600000                         ; 超过就先压成 JPEG，躲 QQ 抓图 10 秒超时
+chat_max_edge = 1536
+chat_jpeg_quality = 85
 ```
 
 生图只在对方明确说「画一张/生图」时触发；生图前用 `[ai] vision_model`（qwen3.7-flash）

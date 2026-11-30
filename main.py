@@ -790,7 +790,17 @@ async def _send_generated(group, prompt, msg_id) -> bool:
             CONFIG.get("ai", "vision_model", fallback="qwen3.7-flash").strip(),
         )
         raw = got["data"]
-        ext = imagegen.ext_for_mime(got.get("mime") or "image/png")
+        mime = got.get("mime") or "image/png"
+        shrunk = imagegen.compress_for_chat(
+            raw,
+            max_bytes=CONFIG.getint("imagegen", "chat_max_bytes", fallback=600_000),
+            max_edge=CONFIG.getint("imagegen", "chat_max_edge", fallback=1536),
+            quality=CONFIG.getint("imagegen", "chat_jpeg_quality", fallback=85),
+        )
+        if shrunk:
+            raw, mime = shrunk
+            log.info("生成图压缩到 %.0f KB（%s）", len(raw) / 1024, mime)
+        ext = imagegen.ext_for_mime(mime)
         name = f"gen-{hashlib.sha256(raw).hexdigest()[:16]}{ext}"
         path = IMAGES_DIR / name
         IMAGES_DIR.mkdir(parents=True, exist_ok=True)

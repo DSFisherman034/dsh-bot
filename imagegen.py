@@ -10,6 +10,7 @@
 """
 
 import base64
+import io
 import logging
 import mimetypes
 import os
@@ -230,3 +231,37 @@ async def generate(desc: str, cfg, ai_base_url: str, ai_api_key: str,
 
 def ext_for_mime(mime: str) -> str:
     return _MIME_EXT.get((mime or "").lower(), ".png")
+
+
+def compress_for_chat(data: bytes, max_bytes: int = 600_000,
+                      max_edge: int = 1536, quality: int = 85):
+    """生成图太大就压成 JPEG，返回 (bytes, mime)；不用压就返回 None。
+
+    QQ 抓公网图发群有约 10 秒超时（40034003 富媒体文件上传超时）：
+    1.6MB 的 PNG 实测 6–10 秒，偶尔就卡死；压到 ~200KB 只要 2–3 秒。
+    透明图铺白底，避免 JPEG 黑底。
+    """
+    if len(data) <= max_bytes:
+        return None
+    try:
+        from PIL import Image
+    except Exception:
+        log.warning("没装 Pillow，生成图不压缩")
+        return None
+    try:
+        im = Image.open(io.BytesIO(data))
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.split()[-1])
+            im = bg
+        else:
+            im = im.convert("RGB")
+        im.thumbnail((max_edge, max_edge), Image.LANCZOS)
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=quality, optimize=True)
+        return out.getvalue(), "image/jpeg"
+    except Exception:
+        log.warning("压缩生成图失败，按原图发", exc_info=True)
+        return None
+
