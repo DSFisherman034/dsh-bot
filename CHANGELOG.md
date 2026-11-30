@@ -2,6 +2,30 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-11-30 · v0.83 可选生图：OpenRouter + 大肥鱼参考图检查
+
+- 用户定：接一个**可选**生图功能，走 OpenRouter key 调
+  `openai/gpt-image-2.6-sunburst`；生图前先用阿里 `qwen3.7-flash` 判断画面是否涉及
+  「大肥鱼/小鲸鱼」角色，是的话带 `/home/dsfisherman/dsh/参考图.png`。
+  这张参考图目前还没传（dsh web 传不进来），缺图时只打日志、纯文生图，等文件出现自动生效。
+- 成本约束（用户强调一张约 1/3 元）：
+  1. 只有人明确说「画一张/生图/给我画…」时才允许；`imagegen.explicit_request` 正则 +
+     `_recent_gen_request` 再查最近 5 分钟的真人消息，模型自己起意会被丢掉。
+  2. 一条回复最多一个 `[[img-gen:…]]`；同群两次生图至少隔 `min_interval=120` 秒；
+     总开关 `[imagegen] enabled`，关掉就完全不调。
+  3. 描述里直接点名大肥鱼的，跳过 qwen 调用，直接带参考图（省一次模型调用）。
+  4. 价格原因不写进给模型的提示词，人设只写「明确要求才用、一条最多一个」。
+- 实现：新增 `imagegen.py`（请求闸门、qwen 判断、`POST /api/v1/images`、
+  `input_references` 参考图、b64/url 兼容、cost 日志）；`main.py` 在 `send_group`
+  里剥 `[[img-gen:]]`，文字先发、图后发，生成图落 `images/gen-<sha16>.png` 走现有
+  `media.upload_and_send`；私信暂不生图。
+- 配置：`config.ini` 新增 `[imagegen]`（git 外）；key 写进
+  `secrets/openrouter.env` 的 `OPENROUTER_API_KEY`（600，不在提交里）。
+- 验证：`reference/imagegen_check.py` 全过；qwen 实测「红烧鱼」→NO、
+  「蓝白鲸鱼女孩端饭碗」→YES；真实生图 1 张（红苹果，1536×1024 PNG，23 秒，
+  cost $0.0413 ≈ 0.29 元），未发群；`main.send_group` 用假 client 验过
+  文字+标记、只有标记两种流；`py_compile` 通过。
+
 ## 2026-11-30 · v0.82 提示词瘦身 + 中英文/数字之间不留空格
 
 - 起因：用户看随新消息发给模型的提示词太长，问哪些不变的部分能挪进总提示词；

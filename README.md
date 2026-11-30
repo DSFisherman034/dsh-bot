@@ -16,6 +16,7 @@
 | `memory.py` | SQLite 群聊流水（7 天）、群事件记忆（60 天）与每群状态 | 要 |
 | `seqretry.py` | 40054005 的同 seq 重试：回放 botsns 上一次真发出去的 (msg_id, msg_seq) | 要 |
 | `markup.py` | 彩色字规范化：`$\textcolor{#RRGGBB}{…}$` → QQ markdown 能渲染的写法 | 要 |
+| `imagegen.py` | 可选生图：OpenRouter `openai/gpt-image-2.6-sunburst`；调用前用 qwen 判断是否带大肥鱼参考图 | 要 |
 | `agent/AGENTS.md` | **主路径人设与输出纪律**（@/插话走 DSH，心跳暂时关闭，下一轮自动生效） | 不要 |
 | `persona.md` | 兜底人设（DSH 桥挂掉时的本地模型、私信；改了立即生效） | 不要 |
 | `config.ini` | 凭据、模型、行为参数 | 要 |
@@ -63,6 +64,18 @@ warmup_silent = 86400       ; 静默多久
 max_reply_chars = 300
 ```
 
+```ini
+[imagegen]
+enabled = true                                  ; 可选生图总开关
+model = openai/gpt-image-2.6-sunburst
+key_file = /home/dsfisherman/dsh/secrets/openrouter.env   ; OPENROUTER_API_KEY=…
+ref_image = /home/dsfisherman/dsh/参考图.png     ; 大肥鱼角色参考图，没有就纯文生图
+min_interval = 120                              ; 同一群两次生图最小间隔（秒）
+```
+
+生图只在对方明确说「画一张/生图」时触发；生图前用 `[ai] vision_model`（qwen3.7-flash）
+判断画面是不是大肥鱼角色，是的话带参考图。一张约 1/3 元，别让它自己起意。
+
 **想让它更活跃**：调小 `ambient_debounce`（5）；心跳先关着，等新的话题机制。
 **想让它更安静**：调大 `ambient_debounce`，或把 `reply_policy` 改成 `mention_only`（只回 @）。
 
@@ -106,7 +119,7 @@ tail -f /opt/dsh-bot/logs/dsh-bot.log    # 收发原始记录（含 msg_id / msg
 
 ```bash
 cd ~/dsh/dsh-bot
-sudo install -o dsfisherman -g dsfisherman -m 644 main.py brain.py memory.py textfix.py markup.py material.py media.py seqretry.py dshbridge.py render.py rawhook.py persona.md README.md CHANGELOG.md /opt/dsh-bot/
+sudo install -o dsfisherman -g dsfisherman -m 644 main.py brain.py memory.py textfix.py markup.py material.py media.py seqretry.py dshbridge.py render.py rawhook.py imagegen.py persona.md README.md CHANGELOG.md /opt/dsh-bot/
 sudo install -o dsfisherman -g dsfisherman -m 600 config.ini /opt/dsh-bot/config.ini
 sudo install -o dsfisherman -g dsfisherman -m 600 agent/AGENTS.md /opt/dsh-bot/agent/AGENTS.md
 sudo systemctl restart dsh-bot
