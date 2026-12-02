@@ -1986,10 +1986,25 @@ async def main():
     )
 
     try:
-        CLIENT = QQClient(appid, appsecret, host, port, Callbacks())
+        # botsns 新版把 callback 挪到第三个位置（host/port 改成关键字参数），
+        # 且 connect_method 默认成了 "websocket"（用户正在加 ws 支持）。
+        # 这里显式声明 webhook，参数全部对上新签名。
+        CLIENT = QQClient(
+            appid, appsecret, Callbacks(),
+            connect_method="webhook",
+            host=host, port=port,
+        )
     except qqexc.ModuleError as exc:
         await report_module_error(exc, "QQClient() 构造")
         raise
+
+    # 新版 botsns 把 FastAPI 的创建挪进了 App.run() 里的 setup_webhook()，
+    # 但 /send 等路由必须在 run 之前挂上。先手动建一次，再把 setup_webhook
+    # 变成空操作——否则 run() 会重建一个只有 webhook 路由的 app，路由全丢。
+    if not hasattr(CLIENT.app, "app"):
+        CLIENT.app.setup_webhook()
+    CLIENT.app.setup_webhook = lambda: None
+
     SEQ_REPLAY = SeqReplay(CLIENT.public)
     log.info("40054005 同 seq 重试已就绪")
 
@@ -2195,6 +2210,8 @@ async def main():
             log.info("webhook 头 sig=%s ts=%s ua=%s",
                      (sig[:12] + "…") if sig else "无", ts or "无",
                      request.headers.get("user-agent", "?"))
+            log.info("webhook 全部头 client=%s %s", request.client.host if request.client else "?",
+                     {k: (v[:24] + "…" if len(v) > 24 else v) for k, v in request.headers.items()})
         return await call_next(request)
 
     @CLIENT.app.app.get("/health")

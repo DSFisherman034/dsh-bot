@@ -2,6 +2,22 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-12-02 · v0.83.9 修「改了 botsns 之后起不来」：新 QQClient 签名 + 延迟建 app
+
+- 现象：dsh-bot 无限重启，`main.py:2018 @CLIENT.app.app.post("/send")` →
+  `AttributeError: 'App' object has no attribute 'app'`；群里从 12-02 06:14 起没再说话。
+- 根因（用户改 botsns 加 ws 支持导致）：① `QQClient.__init__` 参数顺序改成
+  `(appid, appsecret, callback, connect_method="websocket", intents, host, port, ...)`，
+  原来 dsh-bot 按 `(appid, appsecret, host, port, callback)` 传，全错位；
+  ② `App.setup_webhook()` 里的 `self.app = FastAPI()` 挪到 `App.run()` 才执行，
+  路由装饰器在 run 之前跑，`CLIENT.app.app` 还不存在。
+- 修法：构造改成 `QQClient(appid, appsecret, Callbacks(), connect_method="webhook", host=..., port=...)`；
+  挂路由前先 `CLIENT.app.setup_webhook()` 建一次 FastAPI，再把 `setup_webhook` 置空操作，
+  防止 `run()` 重建一个只有 webhook 路由的 app 把 /send 等全丢掉。
+- 验证：重启后 `/health` 200，`/send` / `/send_dc` / `/groups` / `/stats` 路由都在；
+  `tmp/op13_probe.py` 真签名 op13 200、坏签名 404，webhook 链路正常。
+- 待查：用户本地 botsns 签名是否与 /opt 一致；以后 botsns 再动这两个点，dsh-bot 要同步。
+
 ## 2026-12-01 · v0.83.8 生图：固定「画大肥鱼」+ 模型只给一句话差异点
 
 - 用户澄清：v0.83.7 的「把…换成…」还是太专，是把本次「绿毛」写成了永久规则。
