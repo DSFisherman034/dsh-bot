@@ -2,6 +2,19 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-12-02 · v0.83.10 修「进程活了但不处理消息」：Intents 默认全 False
+
+- 接 v0.83.9。服务起来、`/health` 200、webhook 也收到包（19:20「复活@大肥鱼」、
+  20:19「你好」「神活过来了」），但 `messages` 一条不写、日志里也没有 dshbot 的处理记录。
+- 根因：botsns 为 ws 把 `Intents` 的四个开关默认值改成全 `False`，
+  `App.main` 的 webhook 分发第一行就是 `if not get_group_message and not get_group_at_message: return`，
+  于是「收到包 → 直接 return」，回调根本进不来。
+- 修法：构造前显式 `QQIntents()` 并打开 `get_dc_message` / `get_group_message` /
+  `get_group_at_message` / `join_group`，作为 `intents=` 传给 `QQClient`。
+- 验证：重放 19:20 那条真实 addressed 包 → 落库（rowid 10731）、进入 `reply_group`、
+  DSH 会话恢复（sid 63d061a4）并正常回话；`/health` 200，无 Traceback。
+- 备注：这是同一次 botsns 改动的第三处不兼容（前两处见 v0.83.9）。
+
 ## 2026-12-02 · v0.83.9 修「改了 botsns 之后起不来」：新 QQClient 签名 + 延迟建 app
 
 - 现象：dsh-bot 无限重启，`main.py:2018 @CLIENT.app.app.post("/send")` →

@@ -29,7 +29,7 @@ from fastapi import Request
 
 sys.path.insert(0, "/opt")
 
-from qqbot.botsns import QQClient, QQCallbacks  # noqa: E402
+from qqbot.botsns import QQClient, QQCallbacks, QQIntents  # noqa: E402
 from qqbot.botsns.QQClient import exceptions as qqexc  # noqa: E402
 
 from brain import Brain  # noqa: E402
@@ -1985,6 +1985,14 @@ async def main():
         BASE_DIR / "persona.md",
     )
 
+    # botsns 加 ws 后 Intents 默认全 False，webhook 模式也按它过滤；
+    # 不显式打开就是「收到包、回调不触发」——消息全被静默丢掉。
+    intents = QQIntents()
+    intents.get_dc_message = True
+    intents.get_group_message = True
+    intents.get_group_at_message = True
+    intents.join_group = True
+
     try:
         # botsns 新版把 callback 挪到第三个位置（host/port 改成关键字参数），
         # 且 connect_method 默认成了 "websocket"（用户正在加 ws 支持）。
@@ -1992,6 +2000,7 @@ async def main():
         CLIENT = QQClient(
             appid, appsecret, Callbacks(),
             connect_method="webhook",
+            intents=intents,
             host=host, port=port,
         )
     except qqexc.ModuleError as exc:
