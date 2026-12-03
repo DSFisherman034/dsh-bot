@@ -2,6 +2,23 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-12-03 · v0.83.11 黄豆表情补 emoji 对照：`[表情:微笑＝🙂]`
+
+- 用户：botsns 新推的 `replace_face` 带了表情对照表（facename → emoji/短描述，186 项），
+  用来解释 QQ 黄豆表情的含义；dsh-bot 接上。
+- 抄表、不调 botsns 的 `replace_face`：它 `descriptions[facename]` 硬取（botsns 加新表情会 KeyError），
+  且只认 `faceType=1`；群里实际收到过 `faceType=3`（`ext` 同样是 faceId + base64 JSON，实测「流泪」）。
+- 新增 `faces.py`：`FACES` 表 + `describe()` / `render()`；空描述只留名字（衰、666、托腮…），
+  表外名字不吞，坏 ext 退化成 `[表情]`。
+- `render.py`：`FACE_RE` 改认 `faceType=1|3`；`_faces()` 改调 `faces.render()` →
+  `[表情:微笑＝🙂]`，引用里的表情同一套。
+- 两份人设「群聊记录怎么读」各加一行：`＝` 后面是表情的样子/意思，当表情接，别照抄占位。
+- `tools/sync_faces.py`：从 botsns `replace_face.py` 用 ast 抽表；`--check` 只报差异（有差退出码 1），
+  不带参数重写 `faces.py` 的 FACES 段并列出新增/修改/删除。botsns 以后更新表情表就跑它，再 install。
+- 验证：`reference/face_render_check.py` 15 项全过（含真实包 `faceType=3`、引用内表情、
+  未知名字、坏 base64）；`reference/quote_media_check.py` 28 项无回归。
+- 未做：出站没管——模型要是照抄 `[表情:…]` 会原样发出去，先看真实群会不会犯。
+
 ## 2026-12-02 · v0.83.10 修「进程活了但不处理消息」：Intents 默认全 False
 
 - 接 v0.83.9。服务起来、`/health` 200、webhook 也收到包（19:20「复活@大肥鱼」、
