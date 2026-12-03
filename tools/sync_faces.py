@@ -32,14 +32,18 @@ def read_source(path: Path) -> dict[str, str]:
     raise SystemExit(f"{path} 里没找到 descriptions 字典")
 
 
-def read_target(path: Path) -> dict[str, str]:
+def read_target(path: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """读 faces.py 里的 FACES 和手写的 MEANINGS（没有文件就都是空）。"""
     if not path.exists():
-        return {}
+        return {}, {}
     tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "FACES":
-            return ast.literal_eval(node.value)
-    return {}
+        if isinstance(node, ast.Assign):
+            name = getattr(node.targets[0], "id", "")
+            if name in ("FACES", "MEANINGS"):
+                found[name] = ast.literal_eval(node.value)
+    return found.get("FACES", {}), found.get("MEANINGS", {})
 
 
 def block(mapping: dict[str, str]) -> str:
@@ -64,8 +68,9 @@ def main() -> int:
     args = ap.parse_args()
 
     new = read_source(args.source)
-    old = read_target(args.target)
+    old, meanings = read_target(args.target)
     added, removed, changed = diff(old, new)
+    bare = [k for k, v in new.items() if not v and k not in meanings]
 
     for k, v in added:
         print(f"+ {k} = {v}")
@@ -73,6 +78,10 @@ def main() -> int:
         print(f"- {k} = {v}")
     for k, before, after in changed:
         print(f"~ {k}: {before} -> {after}")
+
+    if bare:
+        print(f"⚠ 这些表情 botsns 是空描述、MEANINGS 里也没有：{bare}")
+        print("  模型只看到名字，去 faces.py 的 MEANINGS 里补一句。")
 
     dirty = bool(added or removed or changed)
     if not dirty:

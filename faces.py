@@ -12,6 +12,9 @@ JSON，`text` 字段就是表情名（「微笑」「emm」「酸Q」）。名�
 
 更新：botsns 改了那张表就跑 `python tools/sync_faces.py`，会把下面 FACES 整段重写，
 并列出加了/改了/删了哪些。平时不用管。
+
+botsns 表里有 11 个表情是空描述（衰、托腮、666…），只剩名字模型猜不出是什么；
+在 `MEANINGS` 里补一句人话。它和 FACES 分开，sync 只重写 FACES 段，不会把这些冲掉。
 """
 
 # >>> FACES BEGIN（tools/sync_faces.py 自动生成，手改会被覆盖）
@@ -206,9 +209,27 @@ FACES = {
 # <<< FACES END
 
 
+# botsns 表里是空描述的表情：名字往往自己就能读懂一半，但模型没长眼睛，
+# 补一句「这张脸在说什么」。手写，别指望 sync 带过来。
+MEANINGS = {
+    "衰": "倒霉、一脸衰",
+    "勾引": "勾勾手指、挑逗",
+    "托腮": "双手托腮、听着/等着",
+    "脑阔疼": "头疼、发愁",
+    "期待": "眼巴巴盼着",
+    "元宝": "金元宝、恭喜发财",
+    "花朵脸": "脸边开满花、美滋滋",
+    "我方了": "慌了、顶不住了",
+    "敲敲": "敲两下、提醒你",
+    "666": "6，夸人厉害",
+    "偷感": "偷偷摸摸、心虚",
+}
+
+
 def describe(name: str) -> str:
     """这个表情的对照说明；没有就返回空串（别硬编）。"""
-    return FACES.get((name or "").strip(), "")
+    name = (name or "").strip()
+    return FACES.get(name) or MEANINGS.get(name, "")
 
 
 def render(name: str, super_face: bool = False) -> str:
@@ -222,5 +243,5 @@ def render(name: str, super_face: bool = False) -> str:
     label = "超级表情" if super_face else "表情"
     if not name:
         return f"[{label}]"
-    desc = FACES.get(name, "")
+    desc = describe(name)
     return f"[{label}:{name}＝{desc}]" if desc else f"[{label}:{name}]"
