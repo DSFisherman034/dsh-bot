@@ -209,6 +209,14 @@ FACES = {
 # <<< FACES END
 
 
+# botsns 的 emoji 有几个会误导（比如「续标识」写成 🔘👈👈👈，模型看成在指人），
+# 这些以 OVERRIDES 为准，优先于 FACES。写之前先看真脸长什么样（视频/截图切帧）。
+OVERRIDES = {
+    # 实际是手指猛按一个红色按钮（有按压动画），不是「指我」。
+    "续标识": "👇🔴 手指猛按红色按钮（按一下/续标识）",
+}
+
+
 # botsns 表里是空描述的表情：名字往往自己就能读懂一半，但模型没长眼睛，
 # 补一句「这张脸在说什么」。手写，别指望 sync 带过来。
 MEANINGS = {
@@ -227,9 +235,12 @@ MEANINGS = {
 
 
 def describe(name: str) -> str:
-    """这个表情的对照说明；没有就返回空串（别硬编）。"""
+    """这个表情的对照说明；没有就返回空串（别硬编）。
+
+    优先级：OVERRIDES（手写纠正）> FACES（botsns 表）> MEANINGS（空描述兜底）。
+    """
     name = (name or "").strip()
-    return FACES.get(name) or MEANINGS.get(name, "")
+    return OVERRIDES.get(name) or FACES.get(name) or MEANINGS.get(name, "")
 
 
 def render(name: str, super_face: bool = False) -> str:
