@@ -9,8 +9,8 @@
 - 引用渲染成 `[引用：…]` 前缀（botsns 已解析成 `message.quote`，120 字截断、折成一行）；
   引用的是图片时 botsns 只给出空 content、附件在原始包里，调用方（main.quote_prefix）
   可以算好引用块用 `quote_text=` 传进来，这里只负责拼；
-- 表情渲染成 `[表情:名字＝🙂]`（对照表在 faces.py，QQ 黄豆表情光看名字看不懂），
-  图片渲染成 `[图片]`；
+- 表情渲染成 `[表情:名字＝🙂]`（对照表在 faces.py，QQ 黄豆表情光看名字看不懂）；
+  单独发的「超级表情」（faceType=3）渲染成 `[超级表情:…]`；图片渲染成 `[图片]`；
 - ark 只有确认是 bilibili 才去解析，失败或非 bilibili 一律留一个 `[卡片]` 占位，绝不吞内容。
 """
 
@@ -23,8 +23,9 @@ import httpx
 import faces
 
 MENTION_RE = re.compile(r"<@([A-Za-z0-9]{32})>")
-# faceType=1 是系统表情；faceType=3 也见过（同样是 faceId + base64 ext，实测「流汗」）
-FACE_RE = re.compile(r'<faceType=[13],faceId="(\d+)",ext="([^"]*)">')
+# faceType=1 = 内联系统表情；faceType=3 = QQ「超级表情」（单独发的大号动画版，内容同一个），
+# 两者都是 faceId + base64 ext，群里两种都见过（「流泪」「干饭」）
+FACE_RE = re.compile(r'<faceType=([13]),faceId="(\d+)",ext="([^"]*)">')
 IMAGE_MARK = '<faceType=6,faceId="0",ext="eyJ0ZXh0IjoiIn0=">'
 ARK_RE = re.compile(r"jump_url:\s*(\S+)")
 BILI_RE = re.compile(r"(bilibili\.com|b23\.tv)")
@@ -88,11 +89,12 @@ def quoted_author(text: str) -> str:
 
 def _faces(content: str) -> str:
     def face(m):
+        super_face = m.group(1) == "3"
         try:
-            name = json.loads(base64.b64decode(m.group(2)).decode("utf-8"))["text"]
-            return faces.render(name)
+            name = json.loads(base64.b64decode(m.group(3)).decode("utf-8"))["text"]
+            return faces.render(name, super_face=super_face)
         except Exception:
-            return "[表情]"
+            return "[超级表情]" if super_face else "[表情]"
 
     content = FACE_RE.sub(face, content)
     return content.replace(IMAGE_MARK, "[图片]")

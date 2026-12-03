@@ -7,7 +7,8 @@ JSON，`text` 字段就是表情名（「微笑」「emm」「酸Q」）。名�
 对照表抄自 botsns 的 `QQClient/tools/replace_face.py`（2026-12-03，186 项）：
 那边是 `{facename: emoji}`，dsh-bot 只取表、不调它的 `replace_face`——
 它会 `descriptions[facename]` 硬取（遇到新表情 KeyError），也只认 faceType=1，
-而 QQ 还会发 faceType=3（同样是 faceId/ext 结构，实测「流泪」走过）。
+而 QQ 还会发 faceType=3——那是「超级表情」：同一个表情单独发出来（渲染成图片大小、
+动画更丰富），faceId/ext 结构和 1 完全一样，只是不在句子里。
 
 更新：botsns 改了那张表就跑 `python tools/sync_faces.py`，会把下面 FACES 整段重写，
 并列出加了/改了/删了哪些。平时不用管。
@@ -210,10 +211,16 @@ def describe(name: str) -> str:
     return FACES.get((name or "").strip(), "")
 
 
-def render(name: str) -> str:
-    """渲染成模型能读的占位：`[表情:微笑＝🙂]` / `[表情:衰]`。"""
+def render(name: str, super_face: bool = False) -> str:
+    """渲染成模型能读的占位。
+
+    faceType=1（内联）→ `[表情:微笑＝🙂]`；faceType=3 是 QQ 的「超级表情」，
+    单独发的大号动画版，内容和内联那个是同一个表情，渲染成 `[超级表情:流泪＝😢]`，
+    让模型知道这轮不是句子里夹了个表情，是整只表情怼过来。
+    """
     name = (name or "").strip()
+    label = "超级表情" if super_face else "表情"
     if not name:
-        return "[表情]"
+        return f"[{label}]"
     desc = FACES.get(name, "")
-    return f"[表情:{name}＝{desc}]" if desc else f"[表情:{name}]"
+    return f"[{label}:{name}＝{desc}]" if desc else f"[{label}:{name}]"
