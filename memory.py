@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS memories (
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_memories_group_ts ON memories(group_openid, ts);
+CREATE TABLE IF NOT EXISTS knowledge (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_openid TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'auto',
+    ts REAL NOT NULL,
+    updated_ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_group_ts ON knowledge(group_openid, updated_ts);
 """
 
 
@@ -215,6 +224,111 @@ class Memory:
             (group, limit),
         ).fetchall()
         return list(reversed(rows))
+
+    # ---------- 长期知识库 ----------
+    #
+    # 和 memories 的区别：memories 是「什么时候发生了什么」的流水摘要（60 天），
+    # knowledge 是「以后一直要用到的事实/约定/技术结论」（不自动过期）。
+    # source='manual' 是用户 /知识+ 写的，'auto' 是 qwen 从聊天里抽的。
+
+    def add_knowledge(self, group, content, source="auto", ts=None):
+        content = (content or "").strip()
+        if not content:
+            return 0
+        now = time.time()
+        cur = self.conn.execute(
+            "INSERT INTO knowledge(group_openid,content,source,ts,updated_ts)"
+            " VALUES (?,?,?,?,?)",
+            (group, content[:500], source, ts or now, now),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def update_knowledge(self, kid, content, group=None):
+        """改一条知识；group 给了就同时校验归属，防止跨群误改。"""
+        content = (content or "").strip()
+        if not content:
+            return 0
+        if group is None:
+            cur = self.conn.execute(
+                "UPDATE knowledge SET content=?, updated_ts=? WHERE id=?",
+                (content[:500], time.time(), kid),
+            )
+        else:
+            cur = self.conn.execute(
+                "UPDATE knowledge SET content=?, updated_ts=? WHERE id=? AND group_openid=?",
+                (content[:500], time.time(), kid, group),
+            )
+        self.conn.commit()
+        return cur.rowcount
+
+    def delete_knowledge(self, kid, group=None):
+        if group is None:
+            cur = self.conn.execute("DELETE FROM knowledge WHERE id=?", (kid,))
+        else:
+            cur = self.conn.execute(
+                "DELETE FROM knowledge WHERE id=? AND group_openid=?", (kid, group)
+            )
+        self.conn.commit()
+        return cur.rowcount
+
+    def clear_knowledge(self, group):
+        cur = self.conn.execute("DELETE FROM knowledge WHERE group_openid=?", (group,))
+        self.conn.commit()
+        return cur.rowcount
+
+    def get_knowledge(self, kid, group=None):
+        if group is None:
+            return self.conn.execute(
+                "SELECT id, content, source, ts, updated_ts FROM knowledge WHERE id=?",
+                (kid,),
+            ).fetchone()
+        return self.conn.execute(
+            "SELECT id, content, source, ts, updated_ts FROM knowledge"
+            " WHERE id=? AND group_openid=?",
+            (kid, group),
+        ).fetchone()
+
+    def list_knowledge(self, group, limit=200):
+        """[(id, content, source, ts, updated_ts), ...]，最近更新的在前。"""
+        rows = self.conn.execute(
+            "SELECT id, content, source, ts, updated_ts FROM knowledge"
+            " WHERE group_openid=? ORDER BY updated_ts DESC, id DESC LIMIT ?",
+            (group, limit),
+        ).fetchall()
+        return rows
+
+    def count_knowledge(self, group):
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM knowledge WHERE group_openid=?", (group,)
+        ).fetchone()
+        return row[0] if row else 0
+
+    def knowledge_groups(self):
+        return self.conn.execute(
+            "SELECT group_openid, COUNT(*) FROM knowledge GROUP BY group_openid"
+        ).fetchall()
+
+    def knowledge_messages_after(self, group, after_id, limit=80):
+        """抽取知识用的增量：按 id 正序取最老的 limit 条，不跳消息。
+
+        和 messages_after_id 不同：那个按 id DESC 取最新 N 条，消息一多会跳过
+        中间一段；知识抽取有游标，必须按顺序一条不落地往前推。
+        """
+        rows = self.conn.execute(
+            "SELECT id, author, content, ts, is_bot FROM messages"
+            " WHERE group_openid=? AND id>? AND is_bot=0 ORDER BY id ASC LIMIT ?",
+            (group, after_id, limit),
+        ).fetchall()
+        return rows
+
+    def last_group_of_author(self, author_openid, exclude_dc=True):
+        """这个人最近在哪个群说过话（私信里管知识库时用来定位目标群）。"""
+        sql = ("SELECT group_openid FROM messages WHERE author_openid=?"
+               + (" AND group_openid NOT LIKE 'dc:%'" if exclude_dc else "")
+               + " ORDER BY id DESC LIMIT 1")
+        row = self.conn.execute(sql, (author_openid,)).fetchone()
+        return row[0] if row else None
 
     # ---------- 群状态 ----------
 
@@ -403,5 +517,6 @@ class Memory:
             "messages": self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
             "groups": self.conn.execute("SELECT COUNT(*) FROM groups").fetchone()[0],
             "memories": self.conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0],
+            "knowledge": self.conn.execute("SELECT COUNT(*) FROM knowledge").fetchone()[0],
             "db": self.path,
         }

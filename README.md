@@ -13,7 +13,8 @@
 |---|---|---|
 | `main.py` | 编排：收消息、判断要不要理、发回复、心跳 | 要 |
 | `brain.py` | 提示词组装 + LLM 调用 + 输出清洗 | 要 |
-| `memory.py` | SQLite 群聊流水（7 天）、群事件记忆（60 天）与每群状态 | 要 |
+| `memory.py` | SQLite 群聊流水（7 天）、群事件记忆（60 天）、长期知识库与每群状态 | 要 |
+| `knowledge.py` | 长期知识库：qwen3.7-flash 增量抽取、去重/更新、按相关度注入、`/知识` 命令 | 要 |
 | `seqretry.py` | 40054005 的同 seq 重试：回放 botsns 上一次真发出去的 (msg_id, msg_seq) | 要 |
 | `markup.py` | 彩色字规范化：`$\textcolor{#RRGGBB}{…}$` → QQ markdown 能渲染的写法 | 要 |
 | `imagegen.py` | 可选生图：OpenRouter `openai/gpt-image-2.6-sunburst`；调用前用 qwen 判断是否带大肥鱼参考图 | 要 |
@@ -32,6 +33,9 @@
 不播报新闻。连着两次没人接就静默 24 小时。
 **群事件记忆** → 每 30 分钟把 ≥12 条新消息压成 1–3 条事件，存 `memories` 表，
 注入后续 prompt（最近 8 条，保留 60 天）；启动 5 秒后先补一次。
+**长期知识库** → 每 10 分钟把攒够 12 条的新聊天交给 qwen3.7-flash，抽成长期事实/约定/技术结论存
+`knowledge` 表；同一件事用 update 改原条目。每轮说话前按和当前消息的相关度注入（最多 30 条/2400 字），
+现查数据库不缓存，所以增删改下一句就生效。群内命令 `/知识`。
 **同群发送** → 串行；发送中途来了新消息的追问/纠错（人类或其他 bot），会停掉剩余气泡，交给新消息处理。
 
 两种平台模式都支持：
@@ -79,6 +83,22 @@ chat_jpeg_quality = 85
 生图只在对方明确说「画一张/生图」时触发；生图前用 `[ai] vision_model`（qwen3.7-flash）
 判断画面是不是大肥鱼角色，是的话带参考图。一张约 1/3 元，别让它自己起意。
 
+```ini
+[knowledge]
+enabled = true          ; 长期知识库总开关
+model = qwen3.7-flash   ; 抽取模型；留空回退 [ai] vision_model / model
+interval = 600          ; 后台多久看一次新消息（秒）
+min_messages = 12       ; 每群攒够多少条才调模型（/知识 整理 可强制）
+prompt_limit = 30       ; 每轮最多注入几条
+prompt_max_chars = 2400 ; 每轮最多注入多少字
+max_entries = 200       ; 单群最多抽多少条（也是抽取时给模型的上下文）
+allow_members = false   ; 是否允许群友一起增删改
+```
+
+知识库按群隔离；`knowledge` 表字段是 `id/group_openid/content/source/ts/updated_ts`，
+`source=manual` 是手动写的，`auto` 是 qwen 抽的。抽取游标在 `state` 的 `kn:<群>`。
+**这是长期记忆，不跟 `messages` 一起清**；只在用户手动删时消失。
+
 **想让它更活跃**：调小 `ambient_debounce`（5）；心跳先关着，等新的话题机制。
 **想让它更安静**：调大 `ambient_debounce`，或把 `reply_policy` 改成 `mention_only`（只回 @）。
 
@@ -122,7 +142,7 @@ tail -f /opt/dsh-bot/logs/dsh-bot.log    # 收发原始记录（含 msg_id / msg
 
 ```bash
 cd ~/dsh/dsh-bot
-sudo install -o dsfisherman -g dsfisherman -m 644 main.py brain.py memory.py textfix.py markup.py faces.py material.py media.py seqretry.py dshbridge.py render.py rawhook.py imagegen.py persona.md README.md CHANGELOG.md /opt/dsh-bot/
+sudo install -o dsfisherman -g dsfisherman -m 644 main.py brain.py memory.py knowledge.py textfix.py markup.py faces.py material.py media.py seqretry.py dshbridge.py render.py rawhook.py imagegen.py persona.md README.md CHANGELOG.md /opt/dsh-bot/
 sudo install -o dsfisherman -g dsfisherman -m 600 config.ini /opt/dsh-bot/config.ini
 sudo install -o dsfisherman -g dsfisherman -m 600 agent/AGENTS.md /opt/dsh-bot/agent/AGENTS.md
 sudo systemctl restart dsh-bot
@@ -144,6 +164,40 @@ echo "多行也行" | qq-send <group_openid>
 `{"group": "...", "text": "..."}` / `{"openid": "...", "text": "..."}`，必须带 `x-token`
 （值在 `config.ini [send] token`）。token 是防止公网乱发的唯一屏障——
 这台机器的 nginx 把整个域名反代到 3704，`/send`、`/send_dc` 公网可达，所以**别把 token 贴到聊天记录里**。
+
+## 知识库（v0.84）
+
+群里直接发（命令不送 DSH，直接回执）：
+
+```text
+/知识                    看列表（#编号 [手/自] 内容）
+/知识+ 内容              手动加一条
+/知识- 编号              删
+/知识~ 编号 新内容        改
+/知识 搜 关键词
+/知识 整理               马上从游标后的新聊天里抽一次
+/知识 清空 确认
+```
+
+私信里也能用，会定位到这个人最近说过话的群。默认只有**深海渔民**能增删改（`allow_members=true`
+可放开）；普通群友可以看。
+
+HTTP（带 `x-token`，同 `/send`）：
+
+```bash
+curl -s 'localhost:3704/knowledge?group=CA0C93D7…' -H "x-token: $TOKEN"
+curl -s -X POST localhost:3704/knowledge -H "x-token: $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"group":"CA0C93D7…","content":"…"}'
+curl -s -X PATCH localhost:3704/knowledge -H "x-token: $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"id":12,"group":"CA0C93D7…","content":"…"}'
+curl -s -X DELETE 'localhost:3704/knowledge?id=12&group=CA0C93D7…' -H "x-token: $TOKEN"
+curl -s -X POST localhost:3704/knowledge/extract -H "x-token: $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"group":"CA0C93D7…"}'
+```
+
+**最新性怎么保证**：每轮 prompt 现查 `knowledge` 表，不缓存；抽取时把已有条目一起给模型，
+要求 `update` 同一条而不是重复 `add`；prompt 里写死「这份是本轮最新版，以前轮次的知识作废」，
+所以 DSH 长期会话里残留的旧知识也会被覆盖。
 
 ## 私聊与群上下文（弱隔离）
 

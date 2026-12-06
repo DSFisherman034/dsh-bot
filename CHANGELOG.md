@@ -2,6 +2,29 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-12-05 · v0.84.0 长期知识库：qwen3.7-flash 抽聊天 + 每轮注入 + 增删改
+
+- 新需求：给 bot 配知识库，用 qwen3.7-flash 总结聊天、抽知识条目，说话时自动带上；
+  条目要能增删改，且给 bot 的必须是最新版。
+- `memory.py`：新增 `knowledge` 表（`id/group_openid/content/source/ts/updated_ts`）+
+  CRUD、按群计数、按 id 正序取增量（`knowledge_messages_after`）、按作者找最近群。
+- 新 `knowledge.py`：
+  - 后台每 `interval=600s` 看一次，每群攒够 `min_messages=12` 条新消息才调 qwen3.7-flash；
+    游标 `state[kn:<群>]` 是消息 id，成功解析才推进，失败下轮重试。
+  - 抽取时把已有条目一起给模型，要求同一件事 `update` 原条目，不重复 `add`；
+    代码侧再做一次相似度合并（difflib ≥0.9 或包含关系），防止模型没听指令。
+  - 每轮注入：装得下就全给，装不下按「和当前消息的二元组重合 + 新鲜度」挑 top 30 / 2400 字。
+  - `/知识` 命令：列表、`+` 加、`-` 删、`~` 改、搜、整理、清空确认；默认只有深海渔民能改。
+- `main.py`：`build_dsh_prompt` 加知识块（在群记忆之后）、私信上下文也带、
+  DSH 挂掉走本地模型时也带；群/私信入口拦 `/知识` 直接回执，不烧 DSH；
+  `knowledge_loop` 后台抽取；HTTP `/knowledge` GET/POST/PATCH/DELETE + `/knowledge/extract`。
+- 最新版保证：prompt 现查 SQLite、不缓存；知识块里写死「本轮这份是最新，以前轮次的作废」，
+  解决 DSH 长期会话里旧知识残留；新消息和知识冲突时以新消息为准。
+- 人设两份加「知识库」节（自然用、别念、别提前台、以本轮为准）。
+- 验证：`reference/knowledge_check.py` 全过（抽取/游标/去重/命令/删除即时失效）；
+  真实 qwen3.7-flash 冒烟 8 条聊天 → 成功抽出 2 条、注入块正常。
+- 配置新增 `[knowledge]`（model=qwen3.7-flash、interval、min_messages、prompt_limit 等）。
+
 ## 2026-12-03 · v0.83.15 「续标识」保留原 emoji + 补人话（上一版说错了）
 
 - 用户指出：`🔘` 就是按钮、`👈👈👈` 就是猛戳，botsns 这描述没毛病，别改成干巴巴一句话。

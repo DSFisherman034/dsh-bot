@@ -35,6 +35,7 @@ from qqbot.botsns.QQClient import exceptions as qqexc  # noqa: E402
 from brain import Brain  # noqa: E402
 from render import QUOTE_CLIP, quoted_author, render_incoming  # noqa: E402
 import imagegen  # noqa: E402
+import knowledge  # noqa: E402
 import material  # noqa: E402
 import media  # noqa: E402
 import markup  # noqa: E402
@@ -140,6 +141,7 @@ MEMORY: Memory | None = None
 BRAIN: Brain | None = None
 CLIENT: QQClient | None = None
 BRIDGE: DshBridge | None = None
+KNOWLEDGE: knowledge.Knowledge | None = None
 LAST_PROMPT_TS: dict[str, float] = {}
 # 消息 id 游标：给 DSH 的增量按 id 算，不用本机时间（平台时间慢 1-2 秒会漏消息）
 LAST_SEEN_ID: dict[str, int] = {}
@@ -336,6 +338,57 @@ def is_addressed(message) -> bool:
 
 # ---------------- 处理消息 ----------------
 
+def _command_text(raw: str) -> str:
+    """剥掉 @ 前缀，留下 `/知识...` 命令本体。"""
+    text = raw or ""
+    text = re.sub(r"<@[A-Za-z0-9]{32}>", " ", text)
+    text = re.sub(r"<qqbot-at-user[^>]*/>", " ", text)
+    text = re.sub(r"@[^()\s]{1,32}\([^)\n]{6,}\)", " ", text)
+    return text.strip()
+
+
+async def handle_knowledge_command(group: str, raw: str, author_openid: str,
+                                   msg_id: str | None = None,
+                                   is_dc: bool = False) -> bool:
+    """拦下 /知识 命令，直接回执，不送 DSH（省 token、结果确定）。
+
+    私信里管理时定位到这个人最近说过话的群；找不到就提示去群里用。
+    返回 True = 这条消息已经被命令处理，调用方直接 return。
+    """
+    text = _command_text(raw)
+    if not text.startswith(knowledge.CMD_PREFIX):
+        return False
+    if KNOWLEDGE is None:
+        return False
+
+    target = group
+    if is_dc:
+        target = MEMORY.last_group_of_author(author_openid) or ""
+        if not target:
+            reply = "还没在群里说过话，先在群里发一次 /知识 吧。"
+            sent = await send_dc_text(author_openid, reply)
+            if sent:
+                _record_own(group, sent)
+            return True
+
+    is_owner = author_openid == OWNER_OPENID
+    allow_members = CONFIG.getboolean("knowledge", "allow_members", fallback=False)
+    try:
+        _handled, reply = await KNOWLEDGE.handle_command(
+            target, text, is_owner=is_owner, allow_members=allow_members,
+        )
+    except Exception:
+        log.exception("处理知识库命令失败 group=%s", target[:8])
+        reply = "知识库操作失败了，看日志。"
+    if is_dc:
+        sent = await send_dc_text(author_openid, reply)
+        if sent:
+            _record_own(group, sent)
+    else:
+        await send_group(group, reply, msg_id=msg_id)
+    return True
+
+
 async def handle_group(message, addressed: bool):
     group = message.group_openid
     try:
@@ -348,6 +401,12 @@ async def handle_group(message, addressed: bool):
             content, is_bot=False, ts=_ts(message.timestamp),
         )
         MEMORY.ensure_group(group)
+
+        # /知识 增删改查：直接回执，不跑 DSH（别的机器人发的命令不理）
+        if not is_bot_author and await handle_knowledge_command(
+            group, message.content or "", message.author.openid, msg_id=message.id,
+        ):
+            return
 
         if addressed:
             await reply_group(group, "addressed", message.author.username, msg_id=message.id, message=message)
@@ -377,6 +436,10 @@ async def handle_dc(message):
             ),
             is_bot=False, ts=_ts(message.timestamp),
         )
+        if await handle_knowledge_command(
+            group, message.content or "", message.author.openid, is_dc=True,
+        ):
+            return
         rows = MEMORY.recent_messages(group)
         who = message.author.username or "对方"
 
@@ -402,6 +465,13 @@ async def handle_dc(message):
                         name = "你" if is_bot else (author or "某人")
                         gr_lines.append(f"[{clock}] {name}: {clip_for_prompt(content, 160)}")
                     parts.append("群里最近的消息（群里的人都知道）：\n" + "\n".join(gr_lines))
+                if KNOWLEDGE is not None:
+                    kn = KNOWLEDGE.block(
+                        main_group,
+                        "\n".join(c for _a, c, _ts, _b in gr) + "\n" + (rows[-1][1] if rows else ""),
+                    )
+                    if kn.strip():
+                        parts.append(kn.strip())
                 if parts:
                     extra = (
                         "这是私聊，只有你和对方知道。下面是群里公开的上下文，可以拿来接话，"
@@ -602,7 +672,11 @@ async def reply_group(group, task, who, msg_id=None, message=None):
 
     if not text:  # 只有桥挂了才会走到这里
         rows = MEMORY.recent_messages(group, minutes=90)
-        text, leaked = strip_meta_leak(await BRAIN.respond(rows, task, who))
+        kn = KNOWLEDGE.block(group, "\n".join(c for _a, c, _ts, _b in rows[-10:])) \
+            if KNOWLEDGE is not None else ""
+        text, leaked = strip_meta_leak(
+            await BRAIN.respond(rows, task, who, extra=kn.strip())
+        )
         if leaked:
             log.warning("兜底模型带自我修改，已截到最终那句 task=%s: %r", task, str(text)[:80])
     if not text:
@@ -1449,6 +1523,9 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
 
     lines = []
     for author, content, ts, is_bot in fresh:
+        # /知识 命令已经单独回执了，别再当聊天内容喂给模型
+        if not is_bot and (content or "").strip().startswith(knowledge.CMD_PREFIX):
+            continue
         clock = datetime.fromtimestamp(ts).strftime("%H:%M")
         name = CONFIG.get("bot", "name", fallback="DSH") if is_bot else author
         lines.append(f"[{clock}] {name}: {clip_for_prompt(content, 200)}")
@@ -1471,6 +1548,9 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
             "群内记忆（之前发生的事，参考就好，不要主动复述）：\n"
             + "\n".join(mem_lines) + "\n\n"
         )
+    # 长期知识库：每次现查数据库，查完即用；相关度按这一批新消息算。
+    kn_query = "\n".join(c for _a, c, _ts, b in fresh[-10:] if not b)
+    kn_block = KNOWLEDGE.block(group, kn_query) if KNOWLEDGE is not None else ""
     # 只保留每轮会变的东西。固定的输出格式/彩色字/表情包玩法在 agent/AGENTS.md，
     # 不再每轮重发一遍（2026-11-30 用户：随消息发的提示词太长）。
     mode_block = ""
@@ -1480,6 +1560,7 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
         now_line,
         sum_block,
         mem_block,
+        kn_block,
         head,
         cross_block,
         cut_block,
@@ -1810,6 +1891,25 @@ async def memory_loop():
         await asyncio.sleep(SUMMARY_INTERVAL)
 
 
+async def knowledge_loop():
+    """后台增量抽知识：每 10 分钟看一次，每个群攒够 min_messages 条才调模型。"""
+    await asyncio.sleep(90)
+    while True:
+        try:
+            if CONFIG.getboolean("knowledge", "enabled", fallback=True) and KNOWLEDGE is not None:
+                min_messages = CONFIG.getint("knowledge", "min_messages", fallback=12)
+                for group in MEMORY.known_groups():
+                    if group.startswith(("dc:", "debug:")):
+                        continue
+                    res = await KNOWLEDGE.extract(group, min_messages=min_messages)
+                    if res.get("added") or res.get("updated"):
+                        log.info("知识库 +%d ~%d group=%s",
+                                 res["added"], res["updated"], group[:8])
+        except Exception:
+            log.exception("知识库后台抽取出错")
+        await asyncio.sleep(CONFIG.getint("knowledge", "interval", fallback=600))
+
+
 def _warm_state(group: str) -> dict:
     raw = MEMORY.get_state(f"warm:{group}")
     if not raw:
@@ -1956,7 +2056,7 @@ async def start_bridge():
 # ---------------- 启动 ----------------
 
 async def main():
-    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY
+    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY, KNOWLEDGE
 
     CONFIG = configparser.ConfigParser()
     CONFIG.read(BASE_DIR / "config.ini", encoding="utf-8")
@@ -1984,6 +2084,20 @@ async def main():
         },
         BASE_DIR / "persona.md",
     )
+    kn_model = (CONFIG.get("knowledge", "model", fallback="").strip()
+                or CONFIG.get("ai", "vision_model", fallback="").strip()
+                or CONFIG.get("ai", "model", fallback="").strip())
+    KNOWLEDGE = knowledge.Knowledge(
+        MEMORY,
+        base_url=CONFIG.get("ai", "base_url").strip(),
+        api_key=CONFIG.get("ai", "api_key").strip(),
+        model=kn_model,
+        prompt_limit=CONFIG.getint("knowledge", "prompt_limit", fallback=30),
+        prompt_max_chars=CONFIG.getint("knowledge", "prompt_max_chars", fallback=2400),
+        max_entries=CONFIG.getint("knowledge", "max_entries", fallback=200),
+        timeout=CONFIG.getfloat("knowledge", "timeout", fallback=30.0),
+    )
+    log.info("知识库已就绪 model=%s", kn_model or "-")
 
     # botsns 加 ws 后 Intents 默认全 False，webhook 模式也按它过滤；
     # 不显式打开就是「收到包、回调不触发」——消息全被静默丢掉。
@@ -2206,6 +2320,102 @@ async def main():
             return {"ok": False, "error": str(exc)}
         return {"ok": True, "reply": reply}
 
+    @CLIENT.app.app.get("/knowledge")
+    async def knowledge_api(request: Request):
+        """查知识库：GET /knowledge?group=xxx；不带 group 返回各群条数。"""
+        token = request.headers.get("x-token") or request.query_params.get("token")
+        if not send_token or token != send_token:
+            return {"ok": False, "error": "unauthorized"}
+        group = (request.query_params.get("group") or "").strip()
+        if not group:
+            return {"ok": True, "groups": [
+                {"group": g, "count": n} for g, n in MEMORY.knowledge_groups()
+            ]}
+        return {"ok": True, "group": group, "knowledge": [
+            {
+                "id": r[0], "content": r[1], "source": r[2],
+                "created": r[3], "updated": r[4],
+                "updated_at": datetime.fromtimestamp(r[4]).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            for r in MEMORY.list_knowledge(group, limit=500)
+        ]}
+
+    @CLIENT.app.app.post("/knowledge")
+    async def knowledge_add_api(request: Request):
+        """增：POST {group, content}（手动加的 source=manual）。"""
+        token = request.headers.get("x-token") or request.query_params.get("token")
+        if not send_token or token != send_token:
+            return {"ok": False, "error": "unauthorized"}
+        body = await request.json()
+        group = (body.get("group") or "").strip()
+        content = knowledge._clean_content(body.get("content"))
+        if not group or len(content) < 4:
+            return {"ok": False, "error": "group and content(>=4 chars) required"}
+        kid = MEMORY.add_knowledge(group, content, source="manual")
+        log.info("知识库 API 新增 #%s group=%s", kid, group[:8])
+        return {"ok": True, "id": kid, "content": content}
+
+    @CLIENT.app.app.patch("/knowledge")
+    async def knowledge_update_api(request: Request):
+        """改：PATCH {id, content, group}。"""
+        token = request.headers.get("x-token") or request.query_params.get("token")
+        if not send_token or token != send_token:
+            return {"ok": False, "error": "unauthorized"}
+        body = await request.json()
+        group = (body.get("group") or "").strip()
+        content = knowledge._clean_content(body.get("content"))
+        try:
+            kid = int(body.get("id"))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "id required"}
+        if not group or len(content) < 4:
+            return {"ok": False, "error": "group and content(>=4 chars) required"}
+        if not MEMORY.get_knowledge(kid, group):
+            return {"ok": False, "error": "not found in this group"}
+        MEMORY.update_knowledge(kid, content, group)
+        log.info("知识库 API 修改 #%s group=%s", kid, group[:8])
+        return {"ok": True, "id": kid, "content": content}
+
+    @CLIENT.app.app.delete("/knowledge")
+    async def knowledge_delete_api(request: Request):
+        """删：DELETE /knowledge?id=12&group=xxx（也接受 JSON body）。"""
+        token = request.headers.get("x-token") or request.query_params.get("token")
+        if not send_token or token != send_token:
+            return {"ok": False, "error": "unauthorized"}
+        kid = request.query_params.get("id")
+        group = (request.query_params.get("group") or "").strip()
+        if not kid:
+            try:
+                body = await request.json()
+                kid = body.get("id")
+                group = (body.get("group") or group).strip()
+            except Exception:
+                pass
+        try:
+            kid = int(kid)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "id required"}
+        if not group:
+            return {"ok": False, "error": "group required"}
+        if not MEMORY.get_knowledge(kid, group):
+            return {"ok": False, "error": "not found in this group"}
+        MEMORY.delete_knowledge(kid, group)
+        log.info("知识库 API 删除 #%s group=%s", kid, group[:8])
+        return {"ok": True, "id": kid}
+
+    @CLIENT.app.app.post("/knowledge/extract")
+    async def knowledge_extract_api(request: Request):
+        """立刻抽一次：POST {group}。"""
+        token = request.headers.get("x-token") or request.query_params.get("token")
+        if not send_token or token != send_token:
+            return {"ok": False, "error": "unauthorized"}
+        body = await request.json()
+        group = (body.get("group") or "").strip()
+        if not group or group.startswith("dc:"):
+            return {"ok": False, "error": "group required"}
+        res = await KNOWLEDGE.extract(group, force=True, min_messages=1)
+        return {"ok": bool(res.get("ok")), **res}
+
     @CLIENT.app.app.get("/groups")
     async def groups_api():
         return {"groups": MEMORY.active_groups(minutes=60 * 24 * 7)}
@@ -2239,6 +2449,7 @@ async def main():
     asyncio.create_task(start_bridge())
     asyncio.create_task(heartbeat_loop())
     asyncio.create_task(memory_loop())
+    asyncio.create_task(knowledge_loop())
     asyncio.create_task(housekeeping_loop())
     try:
         await CLIENT.run()
