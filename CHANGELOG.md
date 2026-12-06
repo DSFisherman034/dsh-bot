@@ -2,6 +2,28 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-12-06 · v0.84.2 回退生图功能（生图会转移到别处）
+
+- 用户要生图从 dsh-bot 撤走、之后放到别的地方：删掉 `imagegen.py`、`[[img-gen:]]` 标记、
+  `_send_generated()` 和 `_recent_gen_rows()`、`LAST_GEN`、私信剥标记、`config.ini [imagegen]`、
+  人设「生图」节、README 对应表和配置段；群发文字/图库/知识库逻辑不动。
+- 保留（用户明确要求）：`/home/dsfisherman/dsh/参考图.png`、`/home/dsfisherman/dsh/secrets/openrouter.env`。
+- 清理：`images/gen-*` 三张历史生成图；单测 `reference/imagegen_check.py`。
+- `media.upload_and_send` 的上传超时重试、`seqretry` 的签名修复保留——图库发图也走这条路。
+- 顺带提交此前未入库的 v0.84.1 改动（知识库自动增删改，已在 /opt 部署）。
+
+## 2026-12-06 · v0.84.1 知识库改成模型自动增删改，关掉 API 和人工命令
+
+- 用户澄清：不要「人看列表手动增删改」，要模型根据上文自己判断 **add / update / delete**；
+  HTTP API 关掉。
+- 抽取 prompt 增加 delete：旧说法被推翻/取代、和新条目重复 → 模型输出 `{"op":"delete","id":N}`。
+- `_apply_ops` 实现自动删除，护栏：一轮最多删 5 条、本轮刚 add/update 的条目不删、
+  `source=manual` 的历史条目永不自动删、删除打 INFO 日志（id + 内容 + 模型给的理由）。
+- `/知识` 只留只读：列表 / 搜索 / 整理（立刻抽一次）；`/知识+ /知识- /知识~ /知识 清空` 都回用法，
+  不再改库。`allow_members` 配置删除。
+- 删除 `GET/POST/PATCH/DELETE /knowledge` 和 `/knowledge/extract` 路由；README/INDEX 同步。
+- 单测 `reference/knowledge_check.py` 更新：自动删除上限、manual 保护、只读命令、隐私过滤全过。
+
 ## 2026-12-05 · v0.84.0 长期知识库：qwen3.7-flash 抽聊天 + 每轮注入 + 增删改
 
 - 新需求：给 bot 配知识库，用 qwen3.7-flash 总结聊天、抽知识条目，说话时自动带上；

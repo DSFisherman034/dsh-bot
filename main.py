@@ -371,12 +371,8 @@ async def handle_knowledge_command(group: str, raw: str, author_openid: str,
                 _record_own(group, sent)
             return True
 
-    is_owner = author_openid == OWNER_OPENID
-    allow_members = CONFIG.getboolean("knowledge", "allow_members", fallback=False)
     try:
-        _handled, reply = await KNOWLEDGE.handle_command(
-            target, text, is_owner=is_owner, allow_members=allow_members,
-        )
+        _handled, reply = await KNOWLEDGE.handle_command(target, text)
     except Exception:
         log.exception("处理知识库命令失败 group=%s", target[:8])
         reply = "知识库操作失败了，看日志。"
@@ -1902,9 +1898,10 @@ async def knowledge_loop():
                     if group.startswith(("dc:", "debug:")):
                         continue
                     res = await KNOWLEDGE.extract(group, min_messages=min_messages)
-                    if res.get("added") or res.get("updated"):
-                        log.info("知识库 +%d ~%d group=%s",
-                                 res["added"], res["updated"], group[:8])
+                    if res.get("added") or res.get("updated") or res.get("deleted"):
+                        log.info("知识库 +%d ~%d -%d group=%s",
+                                 res["added"], res["updated"],
+                                 res.get("deleted", 0), group[:8])
         except Exception:
             log.exception("知识库后台抽取出错")
         await asyncio.sleep(CONFIG.getint("knowledge", "interval", fallback=600))
@@ -2319,102 +2316,6 @@ async def main():
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         return {"ok": True, "reply": reply}
-
-    @CLIENT.app.app.get("/knowledge")
-    async def knowledge_api(request: Request):
-        """查知识库：GET /knowledge?group=xxx；不带 group 返回各群条数。"""
-        token = request.headers.get("x-token") or request.query_params.get("token")
-        if not send_token or token != send_token:
-            return {"ok": False, "error": "unauthorized"}
-        group = (request.query_params.get("group") or "").strip()
-        if not group:
-            return {"ok": True, "groups": [
-                {"group": g, "count": n} for g, n in MEMORY.knowledge_groups()
-            ]}
-        return {"ok": True, "group": group, "knowledge": [
-            {
-                "id": r[0], "content": r[1], "source": r[2],
-                "created": r[3], "updated": r[4],
-                "updated_at": datetime.fromtimestamp(r[4]).strftime("%Y-%m-%d %H:%M:%S"),
-            }
-            for r in MEMORY.list_knowledge(group, limit=500)
-        ]}
-
-    @CLIENT.app.app.post("/knowledge")
-    async def knowledge_add_api(request: Request):
-        """增：POST {group, content}（手动加的 source=manual）。"""
-        token = request.headers.get("x-token") or request.query_params.get("token")
-        if not send_token or token != send_token:
-            return {"ok": False, "error": "unauthorized"}
-        body = await request.json()
-        group = (body.get("group") or "").strip()
-        content = knowledge._clean_content(body.get("content"))
-        if not group or len(content) < 4:
-            return {"ok": False, "error": "group and content(>=4 chars) required"}
-        kid = MEMORY.add_knowledge(group, content, source="manual")
-        log.info("知识库 API 新增 #%s group=%s", kid, group[:8])
-        return {"ok": True, "id": kid, "content": content}
-
-    @CLIENT.app.app.patch("/knowledge")
-    async def knowledge_update_api(request: Request):
-        """改：PATCH {id, content, group}。"""
-        token = request.headers.get("x-token") or request.query_params.get("token")
-        if not send_token or token != send_token:
-            return {"ok": False, "error": "unauthorized"}
-        body = await request.json()
-        group = (body.get("group") or "").strip()
-        content = knowledge._clean_content(body.get("content"))
-        try:
-            kid = int(body.get("id"))
-        except (TypeError, ValueError):
-            return {"ok": False, "error": "id required"}
-        if not group or len(content) < 4:
-            return {"ok": False, "error": "group and content(>=4 chars) required"}
-        if not MEMORY.get_knowledge(kid, group):
-            return {"ok": False, "error": "not found in this group"}
-        MEMORY.update_knowledge(kid, content, group)
-        log.info("知识库 API 修改 #%s group=%s", kid, group[:8])
-        return {"ok": True, "id": kid, "content": content}
-
-    @CLIENT.app.app.delete("/knowledge")
-    async def knowledge_delete_api(request: Request):
-        """删：DELETE /knowledge?id=12&group=xxx（也接受 JSON body）。"""
-        token = request.headers.get("x-token") or request.query_params.get("token")
-        if not send_token or token != send_token:
-            return {"ok": False, "error": "unauthorized"}
-        kid = request.query_params.get("id")
-        group = (request.query_params.get("group") or "").strip()
-        if not kid:
-            try:
-                body = await request.json()
-                kid = body.get("id")
-                group = (body.get("group") or group).strip()
-            except Exception:
-                pass
-        try:
-            kid = int(kid)
-        except (TypeError, ValueError):
-            return {"ok": False, "error": "id required"}
-        if not group:
-            return {"ok": False, "error": "group required"}
-        if not MEMORY.get_knowledge(kid, group):
-            return {"ok": False, "error": "not found in this group"}
-        MEMORY.delete_knowledge(kid, group)
-        log.info("知识库 API 删除 #%s group=%s", kid, group[:8])
-        return {"ok": True, "id": kid}
-
-    @CLIENT.app.app.post("/knowledge/extract")
-    async def knowledge_extract_api(request: Request):
-        """立刻抽一次：POST {group}。"""
-        token = request.headers.get("x-token") or request.query_params.get("token")
-        if not send_token or token != send_token:
-            return {"ok": False, "error": "unauthorized"}
-        body = await request.json()
-        group = (body.get("group") or "").strip()
-        if not group or group.startswith("dc:"):
-            return {"ok": False, "error": "group required"}
-        res = await KNOWLEDGE.extract(group, force=True, min_messages=1)
-        return {"ok": bool(res.get("ok")), **res}
 
     @CLIENT.app.app.get("/groups")
     async def groups_api():

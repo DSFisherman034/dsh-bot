@@ -42,6 +42,7 @@ EXTRACT_SYSTEM = (
     "不要提取：寒暄、情绪、一次性玩笑、没有结论的猜测、机器人自己的话。\n"
     "不要提取真实姓名、住址、电话、身份证、账号密码等隐私；昵称和玩笑称呼别当真名。\n"
     "已确认的版本号/发布节点/价格可以收；只是群里转述的传闻要标「（未确认）」，别写成事实。\n"
+    "知识库只保留最新说法：同一件事有更新的结论时，改掉旧条目；旧说法过时或被完全取代时删掉。\n"
     "每条一句话，20-60 字，中文，写清具体对象（项目/软件/人/编号），"
     "不要用「他」「这个」「那个」这种指代。\n"
     "只输出 JSON，不要 Markdown，不要解释。"
@@ -188,7 +189,7 @@ class Knowledge:
         失败不推进游标，下一轮重试。
         """
         out = {"ok": False, "messages": 0, "added": 0, "updated": 0,
-               "skipped": 0, "reason": ""}
+               "deleted": 0, "skipped": 0, "reason": ""}
         if not group or group.startswith("dc:"):
             out["reason"] = "dc"
             return out
@@ -241,13 +242,14 @@ class Knowledge:
             out["reason"] = "bad-json"
             return out
 
-        added, updated, skipped = self._apply_ops(group, entries, ops)
+        added, updated, deleted, skipped = self._apply_ops(group, entries, ops)
         # 模型成功处理过这批才推进游标；否则下一轮会重复抽同一批。
         self.memory.set_state(cursor_key, str(raw_rows[-1][0]))
-        out.update(ok=True, added=added, updated=updated, skipped=skipped)
-        if added or updated:
-            log.info("知识库更新 group=%s +%d ~%d（看了 %d 条消息）",
-                     group[:8], added, updated, len(rows))
+        out.update(ok=True, added=added, updated=updated, deleted=deleted,
+                   skipped=skipped)
+        if added or updated or deleted:
+            log.info("知识库更新 group=%s +%d ~%d -%d（看了 %d 条消息）",
+                     group[:8], added, updated, deleted, len(rows))
         return out
 
     def _extract_user(self, entries, rows) -> str:
@@ -265,19 +267,24 @@ class Knowledge:
             "新聊天：\n" + "\n".join(lines) + "\n\n"
             "输出 JSON，格式：\n"
             '{"ops":[{"op":"add","content":"..."},'
-            '{"op":"update","id":12,"content":"..."}]}\n'
+            '{"op":"update","id":12,"content":"..."},'
+            '{"op":"delete","id":15,"reason":"被新说法取代"}]}\n'
             "规则：\n"
             "- 新事实和已有条目讲同一件事 → 用 update 改那条（保留 id），不要重复 add。\n"
             "- 已有条目被新聊天明确修正/推翻 → update 成最新说法。\n"
+            "- 已有条目已经过时、被新条目完全取代、或和新条目重复 → delete 那条；\n"
+            "  同一件事合并后只留一条，别让旧说法和新说法同时存在。\n"
+            "- delete 要克制：只删明确过时/被取代/重复的，不确定就保留；不要借机清理无关条目。\n"
             "- 只是补充细节、不冲突 → 可以 update 合并，也可以 add 新条目。\n"
-            "- 不要输出 delete；不要修改无关条目；没有值得记的就输出 {\"ops\":[]}。\n"
-            "- 一次最多 10 条。"
+            "- 没有值得记的就输出 {\"ops\":[]}；一次最多 10 条操作，delete 最多 5 条。"
         )
 
-    def _apply_ops(self, group: str, entries, ops) -> tuple[int, int, int]:
-        added = updated = skipped = 0
+    def _apply_ops(self, group: str, entries, ops) -> tuple[int, int, int, int]:
+        added = updated = deleted = skipped = 0
+        max_deletes = 5       # 一轮最多删 5 条，防止模型一次清空
         current = [tuple(r) for r in entries]
         by_id = {r[0]: r for r in current}
+        touched: set[int] = set()   # 本轮改过的条目，别再删掉
         for op in ops[:10]:
             if not isinstance(op, dict):
                 skipped += 1
@@ -296,6 +303,7 @@ class Knowledge:
                     if _norm(same[1]) != _norm(content):
                         self.memory.update_knowledge(same[0], content, group)
                         updated += 1
+                        touched.add(same[0])
                         current = [tuple(r) for r in
                                    self.memory.list_knowledge(group, self.max_entries)]
                         by_id = {r[0]: r for r in current}
@@ -304,6 +312,7 @@ class Knowledge:
                     continue
                 kid = self.memory.add_knowledge(group, content, source="auto")
                 added += 1
+                touched.add(kid)
                 row = (kid, content, "auto", time.time(), time.time())
                 current.insert(0, row)
                 by_id[kid] = row
@@ -321,12 +330,31 @@ class Knowledge:
                     continue
                 self.memory.update_knowledge(kid, content, group)
                 updated += 1
+                touched.add(kid)
                 row = (kid, content, by_id[kid][2], by_id[kid][3], time.time())
                 by_id[kid] = row
                 current = [row if r[0] == kid else r for r in current]
+            elif kind == "delete":
+                try:
+                    kid = int(op.get("id"))
+                except (TypeError, ValueError):
+                    skipped += 1
+                    continue
+                row = by_id.get(kid)
+                if (row is None or kid in touched or row[2] == "manual"
+                        or deleted >= max_deletes):
+                    skipped += 1
+                    continue
+                self.memory.delete_knowledge(kid, group)
+                deleted += 1
+                del by_id[kid]
+                current = [r for r in current if r[0] != kid]
+                log.info("知识库自动删除 group=%s #%s：%s（%s）",
+                         group[:8], kid, row[1][:100],
+                         str(op.get("reason") or "")[:60])
             else:
                 skipped += 1
-        return added, updated, skipped
+        return added, updated, deleted, skipped
 
     @staticmethod
     def _similar(entries, content):
@@ -403,7 +431,7 @@ class Knowledge:
         if not rows:
             if keyword:
                 return f"没有找到包含「{keyword}」的知识。"
-            return "本群知识库还是空的。\n发 /知识+ 内容 添加。"
+            return "本群知识库还是空的；模型会从新聊天里自动加。"
         title = (f"包含「{keyword}」的知识 {len(rows)} 条：" if keyword
                  else f"本群知识库 {len(rows)} 条（最近更新在前）：")
         lines = [title]
@@ -415,17 +443,17 @@ class Knowledge:
             lines.append(f"……还有 {len(rows) - 20} 条，发 /知识 搜 关键词 过滤")
         if not keyword:
             lines.append("")
-            lines.append("[手]=手动加的，[自]=qwen 自动抽的")
-            lines.append("增：/知识+ 内容　删：/知识- 编号　改：/知识~ 编号 新内容")
+            lines.append("知识库由模型根据聊天自动增删改；这里只读。")
             lines.append("整理：/知识 整理　搜索：/知识 搜 关键词")
         return "\n".join(lines)
 
     # ---------------- 命令 ----------------
 
-    async def handle_command(self, group: str, text: str, *,
-                             is_owner: bool = False,
-                             allow_members: bool = False) -> tuple[bool, str]:
-        """处理 /知识 系列命令；不是命令就返回 (False, "")。"""
+    async def handle_command(self, group: str, text: str) -> tuple[bool, str]:
+        """处理 /知识 命令；不是命令就返回 (False, "")。
+
+        只留只读查看和「立刻整理」；增删改由模型在抽取时自己决定，不开放人工操作。
+        """
         text = (text or "").strip()
         if not text.startswith(CMD_PREFIX):
             return False, ""
@@ -439,67 +467,22 @@ class Knowledge:
             if not key:
                 return True, "用法：/知识 搜 关键词"
             return True, self.format_list(group, keyword=key)
-        if action == "help":
-            return True, self._usage()
-
-        if not is_owner and not allow_members:
-            return True, "知识库的增删改只有深海渔民能做；看可以发 /知识。"
-
-        if action == "add":
-            content = _clean_content(arg)
-            if len(content) < 4:
-                return True, "用法：/知识+ 要记住的内容（至少 4 个字）"
-            for row in self.memory.list_knowledge(group, limit=self.max_entries):
-                if _norm(row[1]) == _norm(content):
-                    return True, f"这条已经有了：#{row[0]}"
-            kid = self.memory.add_knowledge(group, content, source="manual")
-            return True, f"记住了 #{kid}：{content}"
-
-        if action == "delete":
-            kid = self._parse_id(arg)
-            if not kid:
-                return True, "用法：/知识- 编号（编号看 /知识）"
-            row = self.memory.get_knowledge(kid, group)
-            if not row:
-                return True, f"本群没有 #{kid} 这条知识。"
-            self.memory.delete_knowledge(kid, group)
-            return True, f"删掉了 #{kid}：{row[1][:40]}"
-
-        if action == "edit":
-            m = re.match(r"(\d+)\s+(.+)", arg.strip(), re.S)
-            if not m:
-                return True, "用法：/知识~ 编号 新的内容"
-            kid, content = int(m.group(1)), _clean_content(m.group(2))
-            if len(content) < 4:
-                return True, "新内容至少 4 个字。"
-            if not self.memory.get_knowledge(kid, group):
-                return True, f"本群没有 #{kid} 这条知识。"
-            self.memory.update_knowledge(kid, content, group)
-            return True, f"改好了 #{kid}：{content}"
-
-        if action == "clear":
-            if "确认" not in arg:
-                n = self.memory.count_knowledge(group)
-                return True, f"确认要清空本群全部 {n} 条知识？发 /知识 清空 确认"
-            n = self.memory.clear_knowledge(group)
-            return True, f"清空了 {n} 条知识。"
-
         if action == "extract":
             res = await self.extract(group, force=True, min_messages=1)
             if res.get("reason") == "busy":
                 return True, "正在整理，等这一轮跑完再看。"
             if not res.get("ok"):
                 return True, f"整理失败（{res.get('reason') or '未知原因'}），下一轮会自动重试。"
-            if res.get("added") or res.get("updated"):
+            if res.get("added") or res.get("updated") or res.get("deleted"):
                 return True, (
-                    f"看了 {res['messages']} 条新消息，新增 {res['added']} 条、"
-                    f"更新 {res['updated']} 条。发 /知识 看最新。"
+                    f"看了 {res['messages']} 条新消息：新增 {res.get('added', 0)}、"
+                    f"更新 {res.get('updated', 0)}、删除 {res.get('deleted', 0)} 条。"
+                    "发 /知识 看最新。"
                 )
             return True, (
-                f"看了 {res['messages']} 条新消息，没有值得记的新知识。"
+                f"看了 {res['messages']} 条新消息，没有值得改的新知识。"
                 if res.get("messages") else "没有新消息要整理。"
             )
-
         return True, self._usage()
 
     @staticmethod
@@ -507,37 +490,26 @@ class Knowledge:
         rest = (rest or "").strip()
         if not rest:
             return "list", ""
+        # 旧的 /知识+ /知识- /知识~ 不再做人工增删改，统一回用法
         if rest[0] in "+-~":
-            return {"+": "add", "-": "delete", "~": "edit"}[rest[0]], rest[1:].strip()
+            return "help", ""
         word, _, arg = rest.partition(" ")
         arg = arg.strip()
         table = {
             "列表": "list", "查看": "list", "list": "list",
-            "添加": "add", "加": "add", "新增": "add", "add": "add",
-            "删除": "delete", "删": "delete", "del": "delete", "delete": "delete",
-            "修改": "edit", "改": "edit", "edit": "edit",
             "整理": "extract", "提取": "extract", "刷新": "extract",
-            "清空": "clear",
             "搜": "search", "搜索": "search", "查": "search", "search": "search",
             "帮助": "help", "help": "help", "用法": "help",
         }
         return table.get(word.lower(), "help"), arg
 
     @staticmethod
-    def _parse_id(arg: str):
-        m = re.search(r"\d+", arg or "")
-        return int(m.group(0)) if m else 0
-
-    @staticmethod
     def _usage() -> str:
         return (
             "/知识 看列表\n"
-            "/知识+ 内容 添加\n"
-            "/知识- 编号 删除\n"
-            "/知识~ 编号 新内容 修改\n"
             "/知识 搜 关键词\n"
-            "/知识 整理（马上从新聊天里抽）\n"
-            "/知识 清空 确认"
+            "/知识 整理（马上从新聊天里抽一次）\n"
+            "知识库由模型根据聊天自动增删改，不用手动加删。"
         )
 
 
