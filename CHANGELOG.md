@@ -2,6 +2,14 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-12-06 · v0.84.3 知识库重复条目：模型要主动删，不只 update
+
+- 真实 qwen 冒烟发现：已有「A 在玩 Minecraft」和「A 正在玩 Minecraft 基岩版」，
+  新聊天确认基岩版时，模型只 update 一条、不 delete 另一条，库里留下两个同义条目。
+- 抽取 prompt 补一条规则 + 示例：已有条目之间讲同一件事、只是措辞不同 → 保留信息最全/最新的，
+  其他 `delete`，不要两条都留。`_apply_ops` 的删除护栏（每轮 5 条、manual 保护）不变。
+- 重跑同一冒烟：`updated=1 deleted=1`，重复条目清掉；`reference/knowledge_check.py` 全过。
+
 ## 2026-12-06 · v0.84.2 回退生图功能（生图会转移到别处）
 
 - 用户要生图从 dsh-bot 撤走、之后放到别的地方：删掉 `imagegen.py`、`[[img-gen:]]` 标记、
