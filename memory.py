@@ -229,7 +229,7 @@ class Memory:
     #
     # 和 memories 的区别：memories 是「什么时候发生了什么」的流水摘要（60 天），
     # knowledge 是「以后一直要用到的事实/约定/技术结论」（不自动过期）。
-    # source='manual' 是用户 /知识+ 写的，'auto' 是 qwen 从聊天里抽的。
+    # source='manual' 是历史手写条目（不会自动删），'auto' 是 qwen 从聊天里抽的。
 
     def add_knowledge(self, group, content, source="auto", ts=None):
         content = (content or "").strip()

@@ -8,7 +8,7 @@
 1. 按群隔离（`dc:` 私聊不单独建库；私信里管理时定位到他最近说话的群）。
 2. 抽取是增量的：游标存在 state 的 `kn:<群>`，只把游标之后的新消息交给模型。
    同时把已有条目一起给模型，要求它「同一件事用 update 改原条目」，避免越积越旧。
-3. 每次拼 prompt 时现查 SQLite，不缓存；`/知识+/-/~` 改完下一句话立即生效。
+3. 每次拼 prompt 时现查 SQLite，不缓存；模型下一轮抽完就生效。
 4. prompt 里明确写「这份是本轮最新版，以前轮次的知识条目作废」——DSH 会话是
    长期持久的，光删库不够，旧知识还留在模型的历史上下文里。
 """
@@ -24,7 +24,6 @@ import httpx
 
 log = logging.getLogger("dshbot")
 
-CMD_PREFIX = "/知识"
 _WS_RE = re.compile(r"\s+")
 _NUM_PREFIX_RE = re.compile(r"^\s*(?:[-•*]|\d+[.、)])\s*")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -74,10 +73,6 @@ def _grams(text: str) -> set[str]:
         else:
             grams.update(run[i:i + 2] for i in range(len(run) - 1))
     return grams
-
-
-def _is_command(content: str) -> bool:
-    return (content or "").strip().startswith(CMD_PREFIX)
 
 
 def _parse_ops(text: str):
@@ -170,7 +165,7 @@ class Knowledge:
 
     async def extract(self, group: str, *, min_messages: int = 12,
                       limit: int = 80, force: bool = False) -> dict:
-        """同一群同时只跑一个抽取（后台循环和 /知识 整理 可能撞车）。"""
+        """同一群同时只跑一个抽取。"""
         if group in self._extracting:
             return {"ok": True, "messages": 0, "added": 0, "updated": 0,
                     "skipped": 0, "reason": "busy"}
@@ -213,8 +208,7 @@ class Knowledge:
             return out
         out["messages"] = len(raw_rows)
 
-        rows = [r for r in raw_rows
-                if not _is_command(r[2]) and (r[2] or "").strip()]
+        rows = [r for r in raw_rows if (r[2] or "").strip()]
         if len(rows) < min_messages and not force:
             # 游标不推进，等攒够；如果这批已经取满，说明后面还有，别卡死。
             if len(raw_rows) >= limit:
@@ -426,95 +420,6 @@ class Knowledge:
             "和新消息冲突时以新消息为准，拿不准的别当事实说。）\n"
             + "\n".join(lines) + "\n\n"
         )
-
-    def format_list(self, group: str, keyword: str = "") -> str:
-        rows = self.memory.list_knowledge(group, limit=self.max_entries)
-        if keyword:
-            rows = [r for r in rows if keyword in r[1]]
-        if not rows:
-            if keyword:
-                return f"没有找到包含「{keyword}」的知识。"
-            return "本群知识库还是空的；模型会从新聊天里自动加。"
-        title = (f"包含「{keyword}」的知识 {len(rows)} 条：" if keyword
-                 else f"本群知识库 {len(rows)} 条（最近更新在前）：")
-        lines = [title]
-        for r in rows[:20]:
-            tag = "手" if r[2] == "manual" else "自"
-            text = r[1] if len(r[1]) <= 100 else r[1][:100] + "…"
-            lines.append(f"#{r[0]} [{tag}] {text}")
-        if len(rows) > 20:
-            lines.append(f"……还有 {len(rows) - 20} 条，发 /知识 搜 关键词 过滤")
-        if not keyword:
-            lines.append("")
-            lines.append("知识库由模型根据聊天自动增删改；这里只读。")
-            lines.append("整理：/知识 整理　搜索：/知识 搜 关键词")
-        return "\n".join(lines)
-
-    # ---------------- 命令 ----------------
-
-    async def handle_command(self, group: str, text: str) -> tuple[bool, str]:
-        """处理 /知识 命令；不是命令就返回 (False, "")。
-
-        只留只读查看和「立刻整理」；增删改由模型在抽取时自己决定，不开放人工操作。
-        """
-        text = (text or "").strip()
-        if not text.startswith(CMD_PREFIX):
-            return False, ""
-
-        rest = text[len(CMD_PREFIX):]
-        action, arg = self._parse_action(rest)
-        if action == "list":
-            return True, self.format_list(group)
-        if action == "search":
-            key = arg.strip()
-            if not key:
-                return True, "用法：/知识 搜 关键词"
-            return True, self.format_list(group, keyword=key)
-        if action == "extract":
-            res = await self.extract(group, force=True, min_messages=1)
-            if res.get("reason") == "busy":
-                return True, "正在整理，等这一轮跑完再看。"
-            if not res.get("ok"):
-                return True, f"整理失败（{res.get('reason') or '未知原因'}），下一轮会自动重试。"
-            if res.get("added") or res.get("updated") or res.get("deleted"):
-                return True, (
-                    f"看了 {res['messages']} 条新消息：新增 {res.get('added', 0)}、"
-                    f"更新 {res.get('updated', 0)}、删除 {res.get('deleted', 0)} 条。"
-                    "发 /知识 看最新。"
-                )
-            return True, (
-                f"看了 {res['messages']} 条新消息，没有值得改的新知识。"
-                if res.get("messages") else "没有新消息要整理。"
-            )
-        return True, self._usage()
-
-    @staticmethod
-    def _parse_action(rest: str) -> tuple[str, str]:
-        rest = (rest or "").strip()
-        if not rest:
-            return "list", ""
-        # 旧的 /知识+ /知识- /知识~ 不再做人工增删改，统一回用法
-        if rest[0] in "+-~":
-            return "help", ""
-        word, _, arg = rest.partition(" ")
-        arg = arg.strip()
-        table = {
-            "列表": "list", "查看": "list", "list": "list",
-            "整理": "extract", "提取": "extract", "刷新": "extract",
-            "搜": "search", "搜索": "search", "查": "search", "search": "search",
-            "帮助": "help", "help": "help", "用法": "help",
-        }
-        return table.get(word.lower(), "help"), arg
-
-    @staticmethod
-    def _usage() -> str:
-        return (
-            "/知识 看列表\n"
-            "/知识 搜 关键词\n"
-            "/知识 整理（马上从新聊天里抽一次）\n"
-            "知识库由模型根据聊天自动增删改，不用手动加删。"
-        )
-
 
 async def _sleep(seconds: float):
     import asyncio

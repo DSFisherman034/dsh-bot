@@ -2,6 +2,15 @@
 
 本文件记录 dsh-bot 的每次改动。Agent 改完代码顺手加一条；回溯问题先看这里。
 
+## 2026-12-06 · v0.84.4 知识库彻底去掉 `/知识` 入口
+
+- 用户要求：`/知识` 整个去掉，不留这种入口。
+- `main.py`：删 `_command_text()`、`handle_knowledge_command()`，群聊/私信不再拦截任何知识库命令；
+  `build_dsh_prompt` 也不再按命令前缀跳过消息。
+- `knowledge.py`：删 `handle_command()`、`format_list()`、`_parse_action()`、`_usage()`、`CMD_PREFIX`；
+  知识库只剩后台自动抽取 + 每轮注入，**没有任何命令或 API 入口**。
+- 单测同步：验证 `handle_command`/`format_list` 已不存在；抽取/自动删除/隐私过滤全过。
+
 ## 2026-12-06 · v0.84.3 知识库重复条目：模型要主动删，不只 update
 
 - 真实 qwen 冒烟发现：已有「A 在玩 Minecraft」和「A 正在玩 Minecraft 基岩版」，

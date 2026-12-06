@@ -332,53 +332,6 @@ def is_addressed(message) -> bool:
 
 # ---------------- 处理消息 ----------------
 
-def _command_text(raw: str) -> str:
-    """剥掉 @ 前缀，留下 `/知识...` 命令本体。"""
-    text = raw or ""
-    text = re.sub(r"<@[A-Za-z0-9]{32}>", " ", text)
-    text = re.sub(r"<qqbot-at-user[^>]*/>", " ", text)
-    text = re.sub(r"@[^()\s]{1,32}\([^)\n]{6,}\)", " ", text)
-    return text.strip()
-
-
-async def handle_knowledge_command(group: str, raw: str, author_openid: str,
-                                   msg_id: str | None = None,
-                                   is_dc: bool = False) -> bool:
-    """拦下 /知识 命令，直接回执，不送 DSH（省 token、结果确定）。
-
-    私信里管理时定位到这个人最近说过话的群；找不到就提示去群里用。
-    返回 True = 这条消息已经被命令处理，调用方直接 return。
-    """
-    text = _command_text(raw)
-    if not text.startswith(knowledge.CMD_PREFIX):
-        return False
-    if KNOWLEDGE is None:
-        return False
-
-    target = group
-    if is_dc:
-        target = MEMORY.last_group_of_author(author_openid) or ""
-        if not target:
-            reply = "还没在群里说过话，先在群里发一次 /知识 吧。"
-            sent = await send_dc_text(author_openid, reply)
-            if sent:
-                _record_own(group, sent)
-            return True
-
-    try:
-        _handled, reply = await KNOWLEDGE.handle_command(target, text)
-    except Exception:
-        log.exception("处理知识库命令失败 group=%s", target[:8])
-        reply = "知识库操作失败了，看日志。"
-    if is_dc:
-        sent = await send_dc_text(author_openid, reply)
-        if sent:
-            _record_own(group, sent)
-    else:
-        await send_group(group, reply, msg_id=msg_id)
-    return True
-
-
 async def handle_group(message, addressed: bool):
     group = message.group_openid
     try:
@@ -391,12 +344,6 @@ async def handle_group(message, addressed: bool):
             content, is_bot=False, ts=_ts(message.timestamp),
         )
         MEMORY.ensure_group(group)
-
-        # /知识 增删改查：直接回执，不跑 DSH（别的机器人发的命令不理）
-        if not is_bot_author and await handle_knowledge_command(
-            group, message.content or "", message.author.openid, msg_id=message.id,
-        ):
-            return
 
         if addressed:
             await reply_group(group, "addressed", message.author.username, msg_id=message.id, message=message)
@@ -426,10 +373,6 @@ async def handle_dc(message):
             ),
             is_bot=False, ts=_ts(message.timestamp),
         )
-        if await handle_knowledge_command(
-            group, message.content or "", message.author.openid, is_dc=True,
-        ):
-            return
         rows = MEMORY.recent_messages(group)
         who = message.author.username or "对方"
 
@@ -1428,9 +1371,6 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
 
     lines = []
     for author, content, ts, is_bot in fresh:
-        # /知识 命令已经单独回执了，别再当聊天内容喂给模型
-        if not is_bot and (content or "").strip().startswith(knowledge.CMD_PREFIX):
-            continue
         clock = datetime.fromtimestamp(ts).strftime("%H:%M")
         name = CONFIG.get("bot", "name", fallback="DSH") if is_bot else author
         lines.append(f"[{clock}] {name}: {clip_for_prompt(content, 200)}")
