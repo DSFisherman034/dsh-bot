@@ -34,7 +34,6 @@ from qqbot.botsns.QQClient import exceptions as qqexc  # noqa: E402
 
 from brain import Brain  # noqa: E402
 from render import QUOTE_CLIP, quoted_author, render_incoming  # noqa: E402
-import imagegen  # noqa: E402
 import knowledge  # noqa: E402
 import material  # noqa: E402
 import media  # noqa: E402
@@ -51,10 +50,6 @@ IMAGES_DIR = BASE_DIR / "images"
 IMG_MARKER = re.compile(r"\[\[img:([^\[\]\n]{1,60})\]\]")
 IMG_SEARCH_RE = re.compile(r"\[\[img-search:([^\[\]\n]{1,80})\]\]")
 IMG_SCOPE_RE = re.compile(r"\[\[img-scope:([^\[\]\n|]{1,60})\|([^\[\]\n]{1,120})\]\]")
-# [[img-gen:画面描述]] 可选生图；一条回复只用第一个
-IMG_GEN_RE = re.compile(r"\[\[img-gen[:：]([^\[\]\n]{1,300})\]\]")
-# 模型写坏了（没闭合/太长/带括号）也不能把标记漏进群
-IMG_GEN_LEFTOVER = re.compile(r"\[\[img-gen[:：][^\n]*")
 IMG_HASH_RE = re.compile(r"h=([0-9a-f]{8})")
 # 判断"是不是在叫我"用；不含单字"鱼"，避免把"吃鱼"当成叫我
 ADDRESS_NAMES = ("DSH", "大肥鱼", "小鲸鱼")
@@ -148,7 +143,6 @@ LAST_SEEN_ID: dict[str, int] = {}
 PENDING_SEEN: dict[str, int] = {}
 LAST_BUBBLES: dict[str, list[int]] = {}
 LAST_IMAGES: dict[str, list[int]] = {}
-LAST_GEN: dict[str, float] = {}          # 上次生图时间，防连着烧钱
 LAST_CUT: dict[str, tuple[int, int]] = {}
 GROUP_SEND_LOCKS: dict[str, asyncio.Lock] = {}
 
@@ -828,75 +822,6 @@ async def _send_part(group, part, msg_id, quote, use_md):
             await CLIENT.group.send_message(group, part, msg_id=msg_id)
 
 
-def _recent_gen_rows(group):
-    """最近 5 分钟的消息；生图闸门和 qwen 语义路由共用。"""
-    try:
-        return MEMORY.recent_messages(group, minutes=5, limit=8)
-    except Exception:
-        return []
-
-
-async def _send_generated(group, prompt, msg_id) -> bool:
-    """执行一条 [[img-gen:...]]：可选开关 → 间隔 → 明确请求 → qwen 检查 → OpenRouter → 发群。"""
-    if not CONFIG.getboolean("imagegen", "enabled", fallback=False):
-        log.info("生图未开启，丢弃标记 group=%s: %r", group[:8], prompt[:40])
-        return False
-    gap = CONFIG.getfloat("imagegen", "min_interval", fallback=120.0)
-    last = LAST_GEN.get(group, 0.0)
-    if time.time() - last < gap:
-        log.info("生图间隔不足（还剩 %.0f 秒），丢弃 group=%s: %r",
-                 gap - (time.time() - last), group[:8], prompt[:40])
-        return False
-    rows = _recent_gen_rows(group)
-    recent = " ".join((c or "") for _a, c, _ts, b in rows if not b)
-    if not imagegen.explicit_request(recent):
-        log.info("没找到明确的生图请求，丢弃 group=%s: %r", group[:8], prompt[:40])
-        return False
-    try:
-        got = await imagegen.generate(
-            prompt, CONFIG,
-            CONFIG.get("ai", "base_url", fallback="").strip(),
-            CONFIG.get("ai", "api_key", fallback="").strip(),
-            CONFIG.get("ai", "vision_model", fallback="qwen3.7-flash").strip(),
-            context=recent,
-        )
-        raw = got["data"]
-        mime = got.get("mime") or "image/png"
-        shrunk = imagegen.compress_for_chat(
-            raw,
-            max_bytes=CONFIG.getint("imagegen", "chat_max_bytes", fallback=600_000),
-            max_edge=CONFIG.getint("imagegen", "chat_max_edge", fallback=1536),
-            quality=CONFIG.getint("imagegen", "chat_jpeg_quality", fallback=85),
-        )
-        if shrunk:
-            raw, mime = shrunk
-            log.info("生成图压缩到 %.0f KB（%s）", len(raw) / 1024, mime)
-        ext = imagegen.ext_for_mime(mime)
-        name = f"gen-{hashlib.sha256(raw).hexdigest()[:16]}{ext}"
-        path = IMAGES_DIR / name
-        IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
-    except Exception:
-        log.exception("生图失败 group=%s: %r", group[:8], prompt[:40])
-        return False
-    try:
-        ok = await media.upload_and_send(
-            CLIENT, group, path, msg_id=msg_id,
-            base_url=CONFIG.get("bot", "image_base", fallback=""),
-            public_dir=Path(CONFIG.get("bot", "image_public_dir", fallback="/var/www/images")),
-        )
-    except Exception:
-        log.exception("生成图发送失败 group=%s", group[:8])
-        return False
-    if ok:
-        LAST_GEN[group] = time.time()
-        log.info("群发生成图 %s: %s（related=%s ref=%s）", group[:8], name,
-                 got.get("related"), got.get("used_ref"))
-    else:
-        log.warning("生成图发送失败 %s group=%s", name, group[:8])
-    return ok
-
-
 async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> bool:
     """返回是否至少发出了一条；同群发送串行，中途被追问会停掉剩余气泡。"""
     text, had_src = strip_sources(text)   # 2026-11-03 群聊不带搜索来源/链接
@@ -911,15 +836,10 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
         log.info("模型用了 img-search %d 次：%r", len(searches), searches[:3])
     text = IMG_SEARCH_RE.sub(lambda m: f"[[img:{m.group(1)}]]", text or "")
     text = await apply_image_scopes(text)
-    gen_prompts = IMG_GEN_RE.findall(text or "")
-    if gen_prompts:
-        log.info("模型请求生图 %d 个：%r", len(gen_prompts), gen_prompts[:1])
-    text = IMG_GEN_RE.sub("", text or "")
-    text = IMG_GEN_LEFTOVER.sub("", text).strip()
     if not group_allows_proactive(group):
         # 这类群不允许主动消息：即使模型写了标记，也合并成一条，别拆
         text = text.replace("<🦄发送>", " ").replace("🦄发送", " ")
-    if not text and not gen_prompts:
+    if not text:
         return False
     if since_id is None:
         since_id = MEMORY.max_id(group)
@@ -928,7 +848,6 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
     lock = GROUP_SEND_LOCKS.setdefault(group, asyncio.Lock())
     sent_count = 0
     sent_image = False
-    gen_ok = False
     stopped = False
     async with lock:
         for i, part in enumerate(bubbles):
@@ -1014,20 +933,14 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
                 gap = min(3.0, gap)
                 log.debug("气泡间隔 %.2fs group=%s", gap, group[:8])
                 await asyncio.sleep(gap)
-        if gen_prompts and not stopped:
-            gen_ok = await _send_generated(group, gen_prompts[0], msg_id)
-            if gen_ok:
-                sent_image = True
-        elif gen_prompts:
-            log.info("发送被中断，生图不跑了 group=%s: %r", group[:8], gen_prompts[0][:40])
-    if sent_count or gen_ok:
+    if sent_count:
         hist = LAST_BUBBLES.setdefault(group, [])
         hist.append(sent_count)
         del hist[:-6]
         ih = LAST_IMAGES.setdefault(group, [])
         ih.append(1 if sent_image else 0)
         del ih[:-6]
-    return sent_count > 0 or gen_ok
+    return sent_count > 0
 
 
 def _record_own(group, text):
@@ -1041,10 +954,6 @@ async def send_dc_text(openid: str, text: str) -> str:
 
     返回实际发出去的文字（已规范化），调用方拿去记上下文。
     """
-    if IMG_GEN_RE.search(text or ""):
-        log.info("私信暂不支持生图，已忽略 [[img-gen:]] 标记")
-    text = IMG_GEN_RE.sub("", text or "")
-    text = IMG_GEN_LEFTOVER.sub("", text).strip()
     if not text:
         return ""
     text = strip_cjk_ascii_spaces(text)   # 2026-11-30 中文和英文/数字之间不留空格
