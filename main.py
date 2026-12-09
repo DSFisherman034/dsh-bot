@@ -1345,6 +1345,18 @@ def cut_status_block(group: str) -> str:
             f"剩余 {total - sent} 条没发；不要把没发的部分当成已经说过。\n\n")
 
 
+# 每轮随消息发一句：会话前面几轮都是真实对话，别只看这一批增量。
+# 2026-12-09 用户要求。起因 00:40 它明明看过转发记录（前 200 字）却答「没看到」：
+# 它只读「上一次回复之后的增量」，没回看上文。
+CONTEXT_HINT = (
+    "上文提醒：这个会话前面几轮都是你和群里的真实对话——更早的消息、你自己说过的话都在里面。"
+    "接话前先扫一眼上文，不要只看这一批新消息；有人问「你看到没／刚才那条／上面那个」，"
+    "先回到上文里找，找到了就按看到的答，别只凭最新几条就答「没看到」；"
+    "上文里确实没有，再说没看到。"
+    "回复仍然只针对最新这条，别把已经过去的话题翻出来重提。"
+)
+
+
 def clip_for_prompt(text: str, limit: int) -> str:
     """把消息截到 limit 字；被截了就注明还剩多少，别让模型以为话说完了。"""
     text = (text or "").strip()
@@ -1407,6 +1419,7 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
         mem_block,
         kn_block,
         head,
+        CONTEXT_HINT,
         cross_block,
         cut_block,
         instruction,
