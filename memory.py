@@ -58,6 +58,16 @@ CREATE TABLE IF NOT EXISTS knowledge (
 CREATE INDEX IF NOT EXISTS idx_knowledge_group_ts ON knowledge(group_openid, updated_ts);
 """
 
+# 提示词里「图库常备」清单的词表：只认这些词，避免从 desc 里抽出「关键词=」之类的垃圾。
+# 顺序就是提示词里的展示顺序（常用的靠前，长尾在后，超出 40 个截断）。2026-12-10 加。
+IMAGE_TAG_VOCAB = (
+    "无语 无奈 摊手 服了 尴尬 难绷 绷不住 破防 看戏 吃瓜 震惊 吓到 "
+    "委屈 求饶 哭 生气 哼 嫌弃 疑惑 问号 懵 思考 卡住 得意 好耶 被夸 笑 "
+    "开心 比心 卖萌 可爱 害羞 捂脸 困 睡觉 熬夜 摸鱼 躺平 干饭 饿 围观 "
+    "点赞 同意 拒绝 不行 偷看 打赏 穷 早上好 你好 害怕 慌 摆烂 叹气 敷衍 "
+    "阴阳怪气 嘲笑 损人 呆滞 佩服 加班 累"
+).split()
+
 
 class Memory:
     def __init__(self, path: str):
@@ -83,6 +93,10 @@ class Memory:
         if "use_when" not in cols:
             # 检索用：这张图适合什么场合/情绪（和 desc 一起算 embedding，见 v0.68）。
             self.conn.execute("ALTER TABLE images ADD COLUMN use_when TEXT DEFAULT ''")
+        if "blocked" not in cols:
+            # 1 = 不参与检索/发送（竖中指、脏话、辱骂这类不适合群里主动发的图）。
+            # 2026-12-10 放开检索池时加的：池子变大，得能挡掉几张。
+            self.conn.execute("ALTER TABLE images ADD COLUMN blocked INTEGER DEFAULT 0")
         self.conn.commit()
 
     # ---------- 消息 ----------
@@ -454,22 +468,50 @@ class Memory:
     def images_with_emb(self):
         """[(hash, path, desc, emb, use_when), ...]，按时间正序。
 
-        只返回 scope 非空的图 = 我们自己标过来源的那批（大肥鱼 24 张 + 熟人互损 1 张）。
-        群友随手发的杂图虽然 kind='表情包'，但不参与选图（画风不统一，见 v0.68）。
+        2026-12-10 起：所有被判成「表情包」的图都进检索池。以前只放 scope 非空的
+        那 25 张自标图，把群友发的橘猫摊手、海豹无语、难绷这类更对味的挡在外面
+        （用户定：只要判定为表情包就应该能被发出去）。截图/照片/广告/其他照旧不进。
         """
         rows = self.conn.execute(
             "SELECT hash, path, desc, emb, use_when FROM images"
-            " WHERE (kind IS NULL OR kind='表情包')"
-            " AND scope IS NOT NULL AND scope != '' ORDER BY ts"
+            " WHERE (kind IS NULL OR kind='表情包') AND COALESCE(blocked,0)=0"
+            " ORDER BY ts"
         ).fetchall()
         return rows
 
     def curated_image_count(self):
         row = self.conn.execute(
             "SELECT COUNT(*) FROM images WHERE (kind IS NULL OR kind='表情包')"
-            " AND scope IS NOT NULL AND scope != ''"
+            " AND COALESCE(blocked,0)=0"
         ).fetchone()
         return row[0] if row else 0
+
+    def image_tags(self, limit: int = 36):
+        """图库里实际有货的高频配图词，按命中张数排序，给提示词拼「常备」清单。
+
+        只从 desc / use_when 里匹配固定词表（不自由抽词），免得清单里混进
+        「关键词=」「来源=」这种后台垃圾；词表外的低频词宁可不列。
+        """
+        rows = self.conn.execute(
+            "SELECT COALESCE(desc,''), COALESCE(use_when,'') FROM images"
+            " WHERE (kind IS NULL OR kind='表情包') AND COALESCE(blocked,0)=0"
+        ).fetchall()
+        hits = {}
+        for desc, use in rows:
+            text = f"{desc} {use}"
+            for w in IMAGE_TAG_VOCAB:
+                if w in text:
+                    hits[w] = hits.get(w, 0) + 1
+        # 按词表顺序（人工排的常用度），不按命中张数：摊手这类只有一张图的词
+        # 命中数少，按 count 排会被「笑」「可爱」挤掉，但恰恰是最该让模型知道的。
+        return [w for w in IMAGE_TAG_VOCAB if hits.get(w)][:limit]
+
+    def set_image_blocked(self, h, blocked=True):
+        """1 = 不进检索池，也不会被发出去（脏话、竖中指、辱骂这类）。"""
+        self.conn.execute(
+            "UPDATE images SET blocked=? WHERE hash=?", (1 if blocked else 0, h)
+        )
+        self.conn.commit()
 
     def set_image_use(self, h, use_when):
         self.conn.execute(

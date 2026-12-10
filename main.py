@@ -1241,10 +1241,10 @@ def bubble_hint(group: str) -> str:
 
 
 def image_hint(group: str) -> str:
-    """只在配图节奏需要纠偏时给一句；「大约每 3 条」的规则在 AGENTS.md。"""
+    """只在配图节奏需要纠偏时给一句；「有贴的就配」的规则在 AGENTS.md。"""
     hist = LAST_IMAGES.get(group, [])[-4:]
     if len(hist) >= 4 and sum(hist) == 0:
-        return "配图：最近四条都没配图，这轮有合适的可以配一张；别硬配。"
+        return "配图：最近四条都没发图，想配就配一张，没贴的不用凑。"
     if sum(hist[-3:]) >= 2:
         return "配图：最近配得有点多，这轮别配。"
     return ""
@@ -1275,16 +1275,24 @@ def mark_image_sent(group: str, path) -> None:
 
 
 def image_library_hint(group: str = "") -> str:
-    """只给一句「图库有多少、怎么用」，不再逐张列描述（v0.68 改成真检索）。
+    """图库多少张 + 常备情绪词 + 怎么用（2026-12-10 改）。
 
-    2026-11-07 查出来：以前把 12（后来 25）张的描述全列进提示词，模型 237 次配图里
-    [[img-search:]] 只用了 4 次，其余全是抄菜单原文——检索只负责「按名字取图」，
-    选择根本没发生。现在清单撤掉，模型按眼前场景自己写 query，embedding 全库检索。
+    v0.68 撤掉逐张描述清单的原因是模型会抄原文（`[[img:desc]]`），选择没发生；
+    但撤成「图库 N 张」又走向另一个极端：模型每轮都在思考里猜「图库里有没有」，
+    猜不准就干脆不发（用户反馈 12-10）。现在折中——只给能搜到的**词**，不给图，
+    并写死契约：写标记永远安全，找不到只发文字。清单由 MEMORY.image_tags() 现算。
     """
     n = MEMORY.curated_image_count()
     if not n:
         return ""
-    return f"图库 {n} 张；想配图就写 [[img-search:一句话]]，没合适的就不发。"
+    tags = MEMORY.image_tags(40)
+    if not tags:
+        return f"图库 {n} 张；想配图就写 [[img-search:一句话]]，没合适的就不发。"
+    return (
+        f"图库 {n} 张，常备这些情绪/场景：{'、'.join(tags)}。\n"
+        "配图就另起一行写 [[img-search:2-6个字]]，挑上面的词、可以组合（如「无语摊手」）；"
+        "清单里没有的就别硬配，找不到系统只发文字，不会出错。"
+    )
 
 
 OTHER_GROUP_HINTS = ("另一个群", "其他群", "别的群", "那个群", "新群", "二群",
