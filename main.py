@@ -160,6 +160,31 @@ def group_turn_lock(group: str) -> asyncio.Lock:
         GROUP_TURN_LOCKS[group] = lock
     return lock
 
+
+def chat_settings(cfg) -> tuple[str, str, str]:
+    """私聊/兜底/摘要这一路的模型。默认官方 DeepSeek API 的 deepseek-flash（1214）。
+
+    阿里云端点（[ai]）留给 qwen 读图、知识抽取和向量；那些接口和 chat 不是同一个
+    家的 key，不能跟着一起换 base_url。需要时可在 config.ini 加 [chat] 覆盖。
+    """
+    base_url = (cfg.get("chat", "base_url", fallback="https://api.deepseek.com") or "").strip()
+    model = (cfg.get("chat", "model", fallback="deepseek-flash") or "").strip()
+    api_key = (cfg.get("chat", "api_key", fallback="") or "").strip() \
+        or (cfg.get("dsh", "api_key", fallback="") or "").strip()
+    return base_url, api_key, model
+
+
+def pick_dm_group(author_openid: str) -> str | None:
+    """私聊里带哪个群的公开上下文：优先这个人最近说话的群，不行再退回最活跃群。"""
+    groups = [g for g in MEMORY.known_groups() if not g.startswith("dc:")]
+    if not groups:
+        return None
+    last = MEMORY.last_group_of_author(author_openid)
+    if last and last in groups:
+        return last
+    return max(groups, key=MEMORY.last_activity)
+
+
 # 上下文滚动压缩：本群会话窗口攒到 50 条（含机器人自己的发言）就把最早 30 条
 # 压成摘要，只留最近 20 条原文；压缩后清掉 DSH 会话，下一轮用「摘要 + 20 条」重开。
 CTX_COMPACT_AT = 50
@@ -393,9 +418,8 @@ async def handle_dc(message):
         # 弱隔离：私聊能看到群里公开的上下文，但群聊永远看不到私聊。
         extra = ""
         try:
-            groups = [g for g in MEMORY.known_groups() if not g.startswith("dc:")]
-            if groups:
-                main_group = max(groups, key=MEMORY.last_activity)
+            main_group = pick_dm_group(message.author.openid)
+            if main_group:
                 parts = []
                 mems = MEMORY.recent_memories(main_group, limit=6)
                 if mems:
@@ -1961,11 +1985,12 @@ async def main():
     for _g in MEMORY.known_groups():
         if MEMORY.get_state(f"ctxbase:{_g}") is None:
             MEMORY.set_state(f"ctxbase:{_g}", MEMORY.window_base(_g, keep=CTX_KEEP))
+    chat_base, chat_key, chat_model = chat_settings(CONFIG)
     BRAIN = Brain(
         {
-            "base_url": CONFIG.get("ai", "base_url").strip(),
-            "api_key": CONFIG.get("ai", "api_key").strip(),
-            "model": CONFIG.get("ai", "model").strip(),
+            "base_url": chat_base,
+            "api_key": chat_key,
+            "model": chat_model,
             "temperature": CONFIG.getfloat("ai", "temperature", fallback=0.9),
             "max_tokens": CONFIG.getint("ai", "max_tokens", fallback=260),
             "name": CONFIG.get("bot", "name", fallback="DSH"),
@@ -1974,7 +1999,7 @@ async def main():
     )
     kn_model = (CONFIG.get("knowledge", "model", fallback="").strip()
                 or CONFIG.get("ai", "vision_model", fallback="").strip()
-                or CONFIG.get("ai", "model", fallback="").strip())
+                or chat_model)
     KNOWLEDGE = knowledge.Knowledge(
         MEMORY,
         base_url=CONFIG.get("ai", "base_url").strip(),
@@ -1986,6 +2011,13 @@ async def main():
         timeout=CONFIG.getfloat("knowledge", "timeout", fallback=30.0),
     )
     log.info("知识库已就绪 model=%s", kn_model or "-")
+    log.info(
+        "模型角色：私聊/兜底/摘要=%s @ %s；知识抽取=%s；读图=%s；向量=%s；DSH 主路径 profile=%s",
+        chat_model or "-", chat_base or "-", kn_model or "-",
+        CONFIG.get("ai", "vision_model", fallback=""),
+        CONFIG.get("ai", "embedding_model", fallback=""),
+        CONFIG.get("dsh", "profile", fallback=""),
+    )
 
     # botsns 加 ws 后 Intents 默认全 False，webhook 模式也按它过滤；
     # 不显式打开就是「收到包、回调不触发」——消息全被静默丢掉。

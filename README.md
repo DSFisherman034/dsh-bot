@@ -5,7 +5,8 @@
 - **webhook**：`https://dshbot.rantindom.com` → nginx :8443 → `127.0.0.1:3704`
 - **服务**：`dsh-bot.service`（systemd，用户 `dsfisherman`）
 - **解释器**：`/opt/qqbot/venv/bin/python`
-- **模型**：阿里云兼容端点 `deepseek-v4.1-flash-1017`（key 在 `config.ini`）
+- **模型**：DSH 主路径走 `deepseek-account/deepseek-flash`（1214）；私聊/兜底/摘要是官方 API 的
+  `deepseek-flash`（同样 1214）；读图/知识抽取/向量用 qwen3.7（阿里云端点，`[ai]`）
 
 ## 结构
 
@@ -99,7 +100,7 @@ DSH 每次请求前会重新读工作区的 AGENTS.md，把变更注入会话。
 cd /opt/dsh-bot && /opt/qqbot/venv/bin/python - <<'PY'
 import asyncio, sys, time; sys.path.insert(0, ".")
 from brain import Brain
-cfg = dict(base_url="...", api_key="...", model="deepseek-v4.1-flash-1017",
+cfg = dict(base_url="...", api_key="...", model="deepseek-flash",
            temperature=0.95, max_tokens=90, name="DSH")
 b = Brain(cfg, "persona.md")
 rows = [("小明", "这破服务器风扇吵死了", time.time()-60, 0)]
