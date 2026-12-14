@@ -1,3 +1,34 @@
+## 2026-12-14 · v0.86.0 模型统一 1214 + 回看/决策/撤回 + 记忆出处
+
+- 按用户「都改，每个改动一个 commit」逐项落地；12 个 commit，可单独 revert。
+- **模型**：DSH 主路径继续 `deepseek-account/deepseek-flash`（1214）；私聊/兜底/摘要
+  改走官方 `https://api.deepseek.com` 的 `deepseek-flash`（同为 1214），不再钉 1017。
+  阿里云 `[ai]` 只留给 qwen 读图/知识抽取/向量。启动日志打印所有角色模型。
+  私聊带群上下文时改用「这个私聊对象最近说话的群」，不再固定最活跃群。
+- **触发**：`_looks_like_followup` 先排除「@ 了别人」，避免刚说过话 180 秒内把别人之间
+  的问句当追问；只有 DSH 报错/桥没起来才走本地兜底，DSH 主动 SKIP/空回复不再被兜底补嘴。
+- **每群决策锁**：锁包住「压缩→取增量→建 prompt→prompt→发送/游标」，防止 @ 回复和插话
+  回合同时取到同一批消息或互相 pop 游标。
+- **知识库**：新增 `status/source_msg_ids/source_authors/extracted_ts`；抽取 prompt 要求
+  op 带来源消息 id；删除改 `status=superseded`（留底、不再注入）；注入时带「谁说的/未确认」。
+- **决策账本**：新增 `decisions.py`，每轮 DSH/本地模型调用 + 发送结果写
+  `logs/decisions.jsonl`（触发、模型、prompt 块/字数、回复、SKIP、耗时）；档案馆加「决策」页。
+- **档案馆回查**：`inspect/indexer.py` 给 turns/messages 补 `group_openid`（从日志+journal+
+  data.db.groups 映射）；`archive_recall.py` 在「上次/之前/还记得」等翻旧账时只读查本群旧消息，
+  最多 5 条短片段注入，不明群/私信/调试群不返回。
+- **撤回自己**：`outbound.py` + qqapi 成功响应 hook 取出站 msg_id（图走 media 回调），
+  记 `logs/message_events.jsonl`；模型可写 `[[recall]]`（可带原因）撤回最近一条模型消息
+  （默认 100 秒内），失败只记日志、不关群主动权限。档案馆按群/正文/时间给原消息标「已撤回」。
+- **暖场**：新增 7~60 天前的「未结话题」来源（从 `memories` 找没下文的约定/问题）。
+- **回放**：`tools/replay_models.py` 可从决策账本或档案馆抽真实轮次，用同一 prompt 调
+  1017/1214 对照；只写本地 JSON，不建会话、不发群。
+- **文档/配置**：README/INDEX 对齐现行功能；`config.ini` 去掉已无人读取的 `mood_enabled`，
+  新增 `[chat]`、`[recall]`、`recall_window_seconds`；部署列表加新 .py。
+- **验收**：`dsh-bot/tests/` 11 个文件全过（触发、锁、模型角色、知识出处/软删除、决策账本、
+  档案馆回查、出站/撤回、未结话题、回放工具）；线上 `/health` 正常、knowledge 自动迁移出新列；
+  出站 hook 实测抓到 DC 消息 id 并手动撤回 200；档案馆重建 4428 轮（4426 有 group_openid），
+  记忆/决策面板真浏览器无 JS 报错。
+
 ## 2026-12-10 · v0.85.0 所有表情包都能发 + 图库常备清单 + 「配图永远安全」契约
 
 - 用户反馈：它思考里老在纠结「图库里有没有准确的图」「安全吗」，有时纠结完决定不发；
