@@ -63,6 +63,37 @@ def _clean_content(text) -> str:
     return text[:300].strip()
 
 
+def _source_ids_from_op(op, msg_meta, fallback_ids):
+    """模型写的 source_msg_ids 只保留本批真实存在的 id；省略就落到整批消息。"""
+    raw = op.get("source_msg_ids")
+    ids = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            try:
+                mid = int(item)
+            except (TypeError, ValueError):
+                continue
+            if mid in msg_meta and mid not in ids:
+                ids.append(mid)
+    if not ids:
+        ids = [mid for mid in fallback_ids if mid in msg_meta]
+    return ids[:40]
+
+
+def _source_authors(ids, msg_meta):
+    authors = []
+    for mid in ids:
+        author = (msg_meta.get(mid) or "").strip()
+        if author and author not in authors:
+            authors.append(author)
+    return authors[:8]
+
+
+def _status_for(content: str) -> str:
+    """聊天里转述的传闻按未确认存；被确认后再 update 成 active。"""
+    return "unverified" if "未确认" in (content or "") else "active"
+
+
 def _grams(text: str) -> set[str]:
     """中文二元组 + 英文/数字词，给「这轮聊天和哪条知识相关」打分。"""
     text = text or ""
@@ -236,7 +267,10 @@ class Knowledge:
             out["reason"] = "bad-json"
             return out
 
-        added, updated, deleted, skipped = self._apply_ops(group, entries, ops)
+        msg_meta = {r[0]: (r[1] or "") for r in rows}
+        added, updated, deleted, skipped = self._apply_ops(
+            group, entries, ops, msg_meta=msg_meta
+        )
         # 模型成功处理过这批才推进游标；否则下一轮会重复抽同一批。
         self.memory.set_state(cursor_key, str(raw_rows[-1][0]))
         out.update(ok=True, added=added, updated=updated, deleted=deleted,
@@ -255,15 +289,17 @@ class Knowledge:
         for _id, author, content, ts, _bot in rows:
             clock = datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
             text = (content or "").strip().replace("\n", " ")[:240]
-            lines.append(f"[{clock}] {author or '某人'}: {text}")
+            lines.append(f"[#{_id}] [{clock}] {author or '某人'}: {text}")
         return (
             "已有知识（id | 内容）：\n" + existing + "\n\n"
             "新聊天：\n" + "\n".join(lines) + "\n\n"
             "输出 JSON，格式：\n"
-            '{"ops":[{"op":"add","content":"..."},'
-            '{"op":"update","id":12,"content":"..."},'
+            '{"ops":[{"op":"add","content":"...","source_msg_ids":[3,4]},'
+            '{"op":"update","id":12,"content":"...","source_msg_ids":[5]},'
             '{"op":"delete","id":15,"reason":"被新说法取代"}]}\n'
             "规则：\n"
+            "- source_msg_ids 是支持这条知识的新聊天消息 id，从新聊天行首的 [#id] 里选；"
+            "不确定可以省略（系统会把这一批消息记为出处）。\n"
             "- 新事实和已有条目讲同一件事 → 用 update 改那条（保留 id），不要重复 add。\n"
             "- 已有条目被新聊天明确修正/推翻 → update 成最新说法。\n"
             "- 已有条目已经过时、被新条目完全取代、或和新条目重复 → delete 那条；\n"
@@ -276,9 +312,11 @@ class Knowledge:
             "- 没有值得记的就输出 {\"ops\":[]}；一次最多 10 条操作，delete 最多 5 条。"
         )
 
-    def _apply_ops(self, group: str, entries, ops) -> tuple[int, int, int, int]:
+    def _apply_ops(self, group: str, entries, ops, msg_meta=None) -> tuple[int, int, int, int]:
         added = updated = deleted = skipped = 0
         max_deletes = 5       # 一轮最多删 5 条，防止模型一次清空
+        msg_meta = msg_meta or {}
+        fallback_ids = list(msg_meta)
         current = [tuple(r) for r in entries]
         by_id = {r[0]: r for r in current}
         touched: set[int] = set()   # 本轮改过的条目，别再删掉
@@ -291,6 +329,10 @@ class Knowledge:
             if content and _PRIVACY_RE.search(content):
                 skipped += 1
                 continue
+            source_ids = _source_ids_from_op(op, msg_meta, fallback_ids)
+            source_authors = _source_authors(source_ids, msg_meta)
+            now = time.time()
+            status = _status_for(content)
             if kind == "add":
                 if len(content) < 4:
                     skipped += 1
@@ -298,19 +340,36 @@ class Knowledge:
                 same = self._similar(current, content)
                 if same:
                     if _norm(same[1]) != _norm(content):
-                        self.memory.update_knowledge(same[0], content, group)
+                        self.memory.update_knowledge(
+                            same[0], content, group,
+                            source_msg_ids=source_ids,
+                            source_authors=source_authors,
+                            status=status, extracted_ts=now,
+                        )
                         updated += 1
                         touched.add(same[0])
                         current = [tuple(r) for r in
                                    self.memory.list_knowledge(group, self.max_entries)]
                         by_id = {r[0]: r for r in current}
                     else:
+                        # 内容没变，但可能是被新聊天再次确认/补充了出处
+                        self.memory.update_knowledge(
+                            same[0], content, group,
+                            source_msg_ids=source_ids,
+                            source_authors=source_authors,
+                            status=status, extracted_ts=now,
+                        )
                         skipped += 1
                     continue
-                kid = self.memory.add_knowledge(group, content, source="auto")
+                kid = self.memory.add_knowledge(
+                    group, content, source="auto",
+                    source_msg_ids=source_ids,
+                    source_authors=source_authors,
+                    status=status, extracted_ts=now,
+                )
                 added += 1
                 touched.add(kid)
-                row = (kid, content, "auto", time.time(), time.time())
+                row = (kid, content, "auto", now, now)
                 current.insert(0, row)
                 by_id[kid] = row
             elif kind == "update":
@@ -323,12 +382,23 @@ class Knowledge:
                     skipped += 1
                     continue
                 if _norm(by_id[kid][1]) == _norm(content):
+                    self.memory.update_knowledge(
+                        kid, content, group,
+                        source_msg_ids=source_ids,
+                        source_authors=source_authors,
+                        status=status, extracted_ts=now,
+                    )
                     skipped += 1
                     continue
-                self.memory.update_knowledge(kid, content, group)
+                self.memory.update_knowledge(
+                    kid, content, group,
+                    source_msg_ids=source_ids,
+                    source_authors=source_authors,
+                    status=status, extracted_ts=now,
+                )
                 updated += 1
                 touched.add(kid)
-                row = (kid, content, by_id[kid][2], by_id[kid][3], time.time())
+                row = (kid, content, by_id[kid][2], by_id[kid][3], now)
                 by_id[kid] = row
                 current = [row if r[0] == kid else r for r in current]
             elif kind == "delete":
@@ -346,7 +416,7 @@ class Knowledge:
                 deleted += 1
                 del by_id[kid]
                 current = [r for r in current if r[0] != kid]
-                log.info("知识库自动删除 group=%s #%s：%s（%s）",
+                log.info("知识库自动作废 group=%s #%s：%s（%s）",
                          group[:8], kid, row[1][:100],
                          str(op.get("reason") or "")[:60])
             else:
@@ -379,7 +449,7 @@ class Knowledge:
         """挑这轮要注入的条目：装得下就全给，装不下按相关度 + 新鲜度取。"""
         limit = self.prompt_limit if limit is None else max(1, int(limit))
         max_chars = self.prompt_max_chars if max_chars is None else max(300, int(max_chars))
-        rows = self.memory.list_knowledge(group, limit=self.max_entries)
+        rows = self.memory.list_knowledge_full(group, limit=self.max_entries)
         if not rows:
             return []
         if len(rows) <= limit and sum(len(r[1]) for r in rows) <= max_chars:
@@ -409,15 +479,29 @@ class Knowledge:
         rows = self.select(group, query)
         if not rows:
             return ""
-        lines = [
-            f"[{datetime.fromtimestamp(r[4]).strftime('%m-%d')}] {r[1]}"
-            for r in rows
-        ]
+        lines = []
+        for r in rows:
+            tags = []
+            authors = []
+            if r[7]:
+                try:
+                    authors = json.loads(r[7])
+                except Exception:
+                    authors = []
+            if isinstance(authors, list) and authors:
+                tags.append("、".join(str(a) for a in authors[:3]) + "说的")
+            if r[5] == "unverified":
+                tags.append("未确认")
+            suffix = f"（{'，'.join(tags)}）" if tags else ""
+            lines.append(
+                f"[{datetime.fromtimestamp(r[4]).strftime('%m-%d')}] {r[1]}{suffix}"
+            )
         return (
             "知识库（你记得的长期事实/约定/技术结论，按和这轮聊天的相关度挑的。"
             "只在自然相关时用，别逐条念，别主动提「知识库」这个词。\n"
             "这份是本轮最新版：以前轮次里出现过的知识条目一律作废，以这份为准；"
-            "和新消息冲突时以新消息为准，拿不准的别当事实说。）\n"
+            "和新消息冲突时以新消息为准，拿不准的别当事实说。"
+            "条目后括号里的「谁说的/未确认」是出处和可信度，只给自己参考，别在群里说出来。）\n"
             + "\n".join(lines) + "\n\n"
         )
 

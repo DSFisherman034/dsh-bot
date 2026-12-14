@@ -5,6 +5,7 @@
 - 消息只留 7 天，避免无限增长；上下文窗口由查询时的 minutes/limit 控制。
 """
 
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -53,7 +54,11 @@ CREATE TABLE IF NOT EXISTS knowledge (
     content TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'auto',
     ts REAL NOT NULL,
-    updated_ts REAL NOT NULL
+    updated_ts REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    source_msg_ids TEXT NOT NULL DEFAULT '',
+    source_authors TEXT NOT NULL DEFAULT '',
+    extracted_ts REAL
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_group_ts ON knowledge(group_openid, updated_ts);
 """
@@ -97,6 +102,23 @@ class Memory:
             # 1 = 不参与检索/发送（竖中指、脏话、辱骂这类不适合群里主动发的图）。
             # 2026-12-10 放开检索池时加的：池子变大，得能挡掉几张。
             self.conn.execute("ALTER TABLE images ADD COLUMN blocked INTEGER DEFAULT 0")
+        kcols = {r[1] for r in self.conn.execute("PRAGMA table_info(knowledge)")}
+        # 长期知识库的出处/状态。旧库补列；status=superseded 表示作废但留底，
+        # 不参与注入，也不物理删除。
+        if "status" not in kcols:
+            self.conn.execute(
+                "ALTER TABLE knowledge ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+            )
+        if "source_msg_ids" not in kcols:
+            self.conn.execute(
+                "ALTER TABLE knowledge ADD COLUMN source_msg_ids TEXT NOT NULL DEFAULT ''"
+            )
+        if "source_authors" not in kcols:
+            self.conn.execute(
+                "ALTER TABLE knowledge ADD COLUMN source_authors TEXT NOT NULL DEFAULT ''"
+            )
+        if "extracted_ts" not in kcols:
+            self.conn.execute("ALTER TABLE knowledge ADD COLUMN extracted_ts REAL")
         self.conn.commit()
 
     # ---------- 消息 ----------
@@ -245,49 +267,94 @@ class Memory:
     # knowledge 是「以后一直要用到的事实/约定/技术结论」（不自动过期）。
     # source='manual' 是历史手写条目（不会自动删），'auto' 是 qwen 从聊天里抽的。
 
-    def add_knowledge(self, group, content, source="auto", ts=None):
+    @staticmethod
+    def _json_text(value):
+        """出处字段存 JSON 数组；也接受已经序列化好的字符串。"""
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        try:
+            return json.dumps(list(value), ensure_ascii=False)
+        except TypeError:
+            return str(value)
+
+    def add_knowledge(self, group, content, source="auto", ts=None,
+                      source_msg_ids=None, source_authors=None,
+                      status="active", extracted_ts=None):
         content = (content or "").strip()
         if not content:
             return 0
         now = time.time()
+        extracted_ts = now if extracted_ts is None else extracted_ts
         cur = self.conn.execute(
-            "INSERT INTO knowledge(group_openid,content,source,ts,updated_ts)"
-            " VALUES (?,?,?,?,?)",
-            (group, content[:500], source, ts or now, now),
+            "INSERT INTO knowledge(group_openid,content,source,ts,updated_ts,"
+            "status,source_msg_ids,source_authors,extracted_ts)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (group, content[:500], source, ts or now, now,
+             status or "active", self._json_text(source_msg_ids),
+             self._json_text(source_authors), extracted_ts),
         )
         self.conn.commit()
         return cur.lastrowid
 
-    def update_knowledge(self, kid, content, group=None):
+    def update_knowledge(self, kid, content, group=None, source_msg_ids=None,
+                         source_authors=None, status=None, extracted_ts=None):
         """改一条知识；group 给了就同时校验归属，防止跨群误改。"""
         content = (content or "").strip()
         if not content:
             return 0
+        sets = ["content=?", "updated_ts=?"]
+        params = [content[:500], time.time()]
+        if source_msg_ids is not None:
+            sets.append("source_msg_ids=?")
+            params.append(self._json_text(source_msg_ids))
+        if source_authors is not None:
+            sets.append("source_authors=?")
+            params.append(self._json_text(source_authors))
+        if status is not None:
+            sets.append("status=?")
+            params.append(status)
+        if extracted_ts is not None:
+            sets.append("extracted_ts=?")
+            params.append(extracted_ts)
         if group is None:
             cur = self.conn.execute(
-                "UPDATE knowledge SET content=?, updated_ts=? WHERE id=?",
-                (content[:500], time.time(), kid),
+                "UPDATE knowledge SET " + ",".join(sets) + " WHERE id=?",
+                (*params, kid),
             )
         else:
             cur = self.conn.execute(
-                "UPDATE knowledge SET content=?, updated_ts=? WHERE id=? AND group_openid=?",
-                (content[:500], time.time(), kid, group),
+                "UPDATE knowledge SET " + ",".join(sets)
+                + " WHERE id=? AND group_openid=?",
+                (*params, kid, group),
             )
         self.conn.commit()
         return cur.rowcount
 
     def delete_knowledge(self, kid, group=None):
+        """作废一条知识（保留原文与出处，不物理删除）。"""
+        now = time.time()
         if group is None:
-            cur = self.conn.execute("DELETE FROM knowledge WHERE id=?", (kid,))
+            cur = self.conn.execute(
+                "UPDATE knowledge SET status='superseded', updated_ts=? WHERE id=?",
+                (now, kid),
+            )
         else:
             cur = self.conn.execute(
-                "DELETE FROM knowledge WHERE id=? AND group_openid=?", (kid, group)
+                "UPDATE knowledge SET status='superseded', updated_ts=?"
+                " WHERE id=? AND group_openid=?",
+                (now, kid, group),
             )
         self.conn.commit()
         return cur.rowcount
 
     def clear_knowledge(self, group):
-        cur = self.conn.execute("DELETE FROM knowledge WHERE group_openid=?", (group,))
+        cur = self.conn.execute(
+            "UPDATE knowledge SET status='superseded', updated_ts=?"
+            " WHERE group_openid=? AND status!='superseded'",
+            (time.time(), group),
+        )
         self.conn.commit()
         return cur.rowcount
 
@@ -303,24 +370,50 @@ class Memory:
             (kid, group),
         ).fetchone()
 
+    def get_knowledge_full(self, kid, group=None):
+        sql = ("SELECT id, content, source, ts, updated_ts, status,"
+               " source_msg_ids, source_authors, extracted_ts FROM knowledge WHERE id=?")
+        params = [kid]
+        if group is not None:
+            sql += " AND group_openid=?"
+            params.append(group)
+        return self.conn.execute(sql, params).fetchone()
+
     def list_knowledge(self, group, limit=200):
-        """[(id, content, source, ts, updated_ts), ...]，最近更新的在前。"""
+        """未作废的条目：[(id, content, source, ts, updated_ts), ...]，最近更新的在前。"""
         rows = self.conn.execute(
             "SELECT id, content, source, ts, updated_ts FROM knowledge"
-            " WHERE group_openid=? ORDER BY updated_ts DESC, id DESC LIMIT ?",
+            " WHERE group_openid=? AND status!='superseded'"
+            " ORDER BY updated_ts DESC, id DESC LIMIT ?",
             (group, limit),
+        ).fetchall()
+        return rows
+
+    def list_knowledge_full(self, group, limit=200, include_superseded=False):
+        """带出处/状态的完整条目，给注入和档案馆看。"""
+        where = "group_openid=?"
+        params = [group]
+        if not include_superseded:
+            where += " AND status!='superseded'"
+        rows = self.conn.execute(
+            "SELECT id, content, source, ts, updated_ts, status,"
+            " source_msg_ids, source_authors, extracted_ts FROM knowledge"
+            f" WHERE {where} ORDER BY updated_ts DESC, id DESC LIMIT ?",
+            (*params, limit),
         ).fetchall()
         return rows
 
     def count_knowledge(self, group):
         row = self.conn.execute(
-            "SELECT COUNT(*) FROM knowledge WHERE group_openid=?", (group,)
+            "SELECT COUNT(*) FROM knowledge WHERE group_openid=? AND status!='superseded'",
+            (group,),
         ).fetchone()
         return row[0] if row else 0
 
     def knowledge_groups(self):
         return self.conn.execute(
-            "SELECT group_openid, COUNT(*) FROM knowledge GROUP BY group_openid"
+            "SELECT group_openid, COUNT(*) FROM knowledge WHERE status!='superseded'"
+            " GROUP BY group_openid"
         ).fetchall()
 
     def knowledge_messages_after(self, group, after_id, limit=80):
