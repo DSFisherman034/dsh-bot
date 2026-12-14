@@ -35,6 +35,7 @@ from qqbot.botsns.QQClient import exceptions as qqexc  # noqa: E402
 from brain import Brain  # noqa: E402
 from archive_recall import ArchiveRecall  # noqa: E402
 from decisions import DecisionLog  # noqa: E402
+from outbound import CURRENT_SEND, OutboundLog  # noqa: E402
 from render import QUOTE_CLIP, quoted_author, render_incoming  # noqa: E402
 import knowledge  # noqa: E402
 import material  # noqa: E402
@@ -53,6 +54,10 @@ IMG_MARKER = re.compile(r"\[\[img:([^\[\]\n]{1,60})\]\]")
 IMG_SEARCH_RE = re.compile(r"\[\[img-search:([^\[\]\n]{1,80})\]\]")
 IMG_SCOPE_RE = re.compile(r"\[\[img-scope:([^\[\]\n|]{1,60})\|([^\[\]\n]{1,120})\]\]")
 IMG_HASH_RE = re.compile(r"h=([0-9a-f]{8})")
+RECALL_MARK_RE = re.compile(
+    r"\[\[\s*recall(?:\s*[:：]\s*([^\]\n]{0,80}))?\s*\]\]", re.I
+)
+SEND_PATH_RE = re.compile(r"^/v2/(groups|users)/([^/]+)/messages$")
 # 判断"是不是在叫我"用；不含单字"鱼"，避免把"吃鱼"当成叫我
 ADDRESS_NAMES = ("DSH", "大肥鱼", "小鲸鱼")
 # 渲染后的 mention：@名字(openid)
@@ -141,6 +146,7 @@ BRIDGE: DshBridge | None = None
 KNOWLEDGE: knowledge.Knowledge | None = None
 DECISIONS: DecisionLog | None = None
 ARCHIVE_RECALL: ArchiveRecall | None = None
+OUTBOUND: OutboundLog | None = None
 LAST_PROMPT_TS: dict[str, float] = {}
 LAST_DECISION_ID: dict[str, str | None] = {}
 LAST_DECISION_OUTCOME: dict[str, str] = {}
@@ -495,7 +501,7 @@ async def handle_dc(message):
                 )
                 return
         await asyncio.sleep(_typing_delay(text))
-        sent = await send_dc_text(message.author.openid, text)
+        sent = await send_dc_text(message.author.openid, text, decision_id=decision_id)
         if not sent:
             log_brain_decision(
                 decision_id, group, "dc", who, meta, brain_started, text,
@@ -872,6 +878,14 @@ async def _send_part(group, part, msg_id, quote, use_md):
 async def send_group(group, text, msg_id=None, quote_id=None, since_id=None,
                      decision_id=None) -> bool:
     """返回是否至少发出了一条；同群发送串行，中途被追问会停掉剩余气泡。"""
+    m = RECALL_MARK_RE.search(text or "")
+    if m:
+        reason = (m.group(1) or "").strip()
+        text = RECALL_MARK_RE.sub("", text or "").strip()
+        if decision_id:
+            await recall_last_sent("group", group, decision_id, reason)
+        else:
+            log.info("剥离非模型群消息里的 recall 标记 group=%s", group[:8])
     text, had_src = strip_sources(text)   # 2026-11-03 群聊不带搜索来源/链接
     if had_src:
         log.info("剥掉搜索来源 group=%s: %r", group[:8], (text or "")[:60])
@@ -916,6 +930,7 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None,
                             CLIENT, group, Path(row[0]), msg_id=msg_id,
                             base_url=CONFIG.get("bot", "image_base", fallback=""),
                             public_dir=Path(CONFIG.get("bot", "image_public_dir", fallback="/var/www/images")),
+                            on_sent=_media_send_cb("group", group, decision_id),
                         )
                         if ok_img:
                             sent_count += 1
@@ -935,28 +950,36 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None,
                 # 彩色字是 QQ markdown 的 LaTeX 扩展，只有 markdown 消息才渲染
                 use_md = "qqbot-at-user" in part or "\\textcolor" in part
                 attempt = 0
-                while True:
-                    try:
-                        if attempt == 0 or SEQ_REPLAY is None:
-                            await _send_part(group, part, msg_id, quote, use_md)
-                        else:
-                            with SEQ_REPLAY.replay(group) as pinned:
+                token = CURRENT_SEND.set({
+                    "scope": "group", "target": group, "text": part,
+                    "decision_id": decision_id,
+                    "origin": "model" if decision_id else "external",
+                })
+                try:
+                    while True:
+                        try:
+                            if attempt == 0 or SEQ_REPLAY is None:
                                 await _send_part(group, part, msg_id, quote, use_md)
-                            if pinned:
-                                log.info("40054005 同 seq 重试成功 group=%s: %s",
-                                         group[:8], part[:60])
                             else:
-                                log.info("40054005 重试成功（没记到上次的 seq，用的新 seq）group=%s",
-                                         group[:8])
-                        break
-                    except qqexc.ModuleError as exc:
-                        if (getattr(exc, "err_code", None) != 40054005
-                                or attempt >= SEQ_RETRIES):
-                            raise
-                        attempt += 1
-                        log.warning("40054005 消息被去重，同 seq 重试 %d/%d group=%s: %s",
-                                    attempt, SEQ_RETRIES, group[:8], part[:40])
-                        await asyncio.sleep(SEQ_RETRY_DELAY * attempt)
+                                with SEQ_REPLAY.replay(group) as pinned:
+                                    await _send_part(group, part, msg_id, quote, use_md)
+                                if pinned:
+                                    log.info("40054005 同 seq 重试成功 group=%s: %s",
+                                             group[:8], part[:60])
+                                else:
+                                    log.info("40054005 重试成功（没记到上次的 seq，用的新 seq）group=%s",
+                                             group[:8])
+                            break
+                        except qqexc.ModuleError as exc:
+                            if (getattr(exc, "err_code", None) != 40054005
+                                    or attempt >= SEQ_RETRIES):
+                                raise
+                            attempt += 1
+                            log.warning("40054005 消息被去重，同 seq 重试 %d/%d group=%s: %s",
+                                        attempt, SEQ_RETRIES, group[:8], part[:40])
+                            await asyncio.sleep(SEQ_RETRY_DELAY * attempt)
+                finally:
+                    CURRENT_SEND.reset(token)
                 _record_own(group, part)
                 MEMORY.mark_bot_spoke(group)
                 sent_count += 1
@@ -1010,16 +1033,82 @@ def _record_own(group, text):
     )
 
 
-async def send_dc_text(openid: str, text: str) -> str:
+def _media_send_cb(scope: str, target: str, decision_id: str | None):
+    """media 自己开 httpx client，不走 qqapi 的 response hook；发图成功时补记。"""
+    def cb(msg_id, payload):
+        if OUTBOUND is None or not msg_id:
+            return
+        ref = (payload or {}).get("message_reference") or {}
+        OUTBOUND.record_send(
+            scope=scope, target=target, msg_id=msg_id, text="", kind="image",
+            origin="model" if decision_id else "external",
+            decision_id=decision_id, msg_seq=(payload or {}).get("msg_seq"),
+            incoming_msg_id=(payload or {}).get("msg_id"),
+            quote_id=ref.get("message_id"), ts=time.time(),
+        )
+    return cb
+
+
+async def recall_last_sent(scope: str, target: str, decision_id: str | None,
+                           reason: str = "") -> bool:
+    """撤回本 scope 最近一条模型发出的消息；失败只记日志，不碰群状态。"""
+    if OUTBOUND is None or CLIENT is None or not decision_id:
+        return False
+    max_age = CONFIG.getint("behavior", "recall_window_seconds", fallback=100)
+    rec = OUTBOUND.last_unrecalled(scope, target, max_age, origin="model")
+    if not rec:
+        log.info("撤回：最近没有可撤的模型消息 %s=%s", scope, target[:8])
+        return False
+    msg_id = rec["msg_id"]
+    try:
+        if scope == "group":
+            await CLIENT.group.recall(target, msg_id)
+        else:
+            await CLIENT.dc.recall(target, msg_id)
+    except Exception as exc:
+        err_code = getattr(exc, "err_code", None)
+        log.warning("撤回失败 %s=%s msg=%s err=%s：%s",
+                    scope, target[:8], msg_id[:16], err_code, str(exc)[:200])
+        OUTBOUND.record_recall(
+            scope=scope, target=target, msg_id=msg_id, text=rec.get("text", ""),
+            sent_ts=rec.get("ts"), reason=reason, decision_id=decision_id,
+            ok=False, err_code=err_code,
+        )
+        return False
+    OUTBOUND.record_recall(
+        scope=scope, target=target, msg_id=msg_id, text=rec.get("text", ""),
+        sent_ts=rec.get("ts"), reason=reason, decision_id=decision_id, ok=True,
+    )
+    log.info("已撤回自己消息 %s=%s msg=%s：%s",
+             scope, target[:8], msg_id[:16], (rec.get("text") or "")[:40])
+    return True
+
+
+async def send_dc_text(openid: str, text: str, decision_id: str | None = None) -> str:
     """私信发送：有彩色字就走 markdown，失败退回纯文本。
 
     返回实际发出去的文字（已规范化），调用方拿去记上下文。
     """
     if not text:
         return ""
+    m = RECALL_MARK_RE.search(text)
+    if m:
+        reason = (m.group(1) or "").strip()
+        text = RECALL_MARK_RE.sub("", text).strip()
+        if decision_id:
+            await recall_last_sent("dc", openid, decision_id, reason)
+        else:
+            log.info("剥离非模型私信里的 recall 标记 %s", openid[:8])
+        if not text:
+            return ""
     text = strip_cjk_ascii_spaces(text)   # 2026-11-30 中文和英文/数字之间不留空格
     text, colors = markup.normalize_colors(text)
     if colors:
+        token = CURRENT_SEND.set({
+            "scope": "dc", "target": openid, "text": text,
+            "decision_id": decision_id,
+            "origin": "model" if decision_id else "external",
+        })
         try:
             await CLIENT.dc.send_markdown(openid, text)
             return text
@@ -1028,7 +1117,17 @@ async def send_dc_text(openid: str, text: str) -> str:
             text = markup.strip_colors(text)
             if not text.strip():
                 return ""
-    await CLIENT.dc.send_message(openid, text)
+        finally:
+            CURRENT_SEND.reset(token)
+    token = CURRENT_SEND.set({
+        "scope": "dc", "target": openid, "text": text,
+        "decision_id": decision_id,
+        "origin": "model" if decision_id else "external",
+    })
+    try:
+        await CLIENT.dc.send_message(openid, text)
+    finally:
+        CURRENT_SEND.reset(token)
     return text
 
 
@@ -2139,11 +2238,12 @@ async def start_bridge():
 # ---------------- 启动 ----------------
 
 async def main():
-    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY, KNOWLEDGE, DECISIONS, ARCHIVE_RECALL
+    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY, KNOWLEDGE, DECISIONS, ARCHIVE_RECALL, OUTBOUND
 
     CONFIG = configparser.ConfigParser()
     CONFIG.read(BASE_DIR / "config.ini", encoding="utf-8")
     DECISIONS = DecisionLog(BASE_DIR / "logs" / "decisions.jsonl")
+    OUTBOUND = OutboundLog(BASE_DIR / "logs" / "message_events.jsonl")
     if CONFIG.getboolean("recall", "enabled", fallback=True):
         ARCHIVE_RECALL = ArchiveRecall(
             CONFIG.get("recall", "db_path", fallback="~/dsh/inspect/inspect.db"),
@@ -2238,14 +2338,61 @@ async def main():
                 return
             tid = (resp.headers.get("X-Tps-Trace-Id")
                    or resp.headers.get("x-tps-trace-id") or "-")
-            body = (resp.content or b"")[:300].decode("utf-8", "replace")
+            data = await resp.aread()
+            body = (data or b"")[:300].decode("utf-8", "replace")
             log.warning("QQ接口%d trace=%s %s body=%s", resp.status_code, tid,
                         str(resp.request.url).split("/v2/")[-1][:48], body)
         except Exception:
             log.warning("记录 QQ trace 失败", exc_info=True)
 
+    async def _record_qq_send(resp):
+        """捞发送成功响应里的出站消息 id；回调出错绝不影响发送。"""
+        try:
+            if resp.request.method != "POST":
+                return
+            m = SEND_PATH_RE.match(resp.request.url.path)
+            if not m or resp.status_code >= 400:
+                return
+            await resp.aread()
+            try:
+                body = resp.json()
+            except Exception:
+                return
+            msg_id = body.get("id")
+            if not msg_id or OUTBOUND is None:
+                return
+            try:
+                payload = json.loads(resp.request.content or b"{}")
+            except Exception:
+                payload = {}
+            scope = "group" if m.group(1) == "groups" else "dc"
+            msg_type = payload.get("msg_type")
+            if msg_type == 2:
+                sent_text = (payload.get("markdown") or {}).get("content", "")
+                kind = "markdown"
+            elif msg_type == 7:
+                sent_text = ""
+                kind = "image"
+            else:
+                sent_text = payload.get("content", "")
+                kind = "text"
+            ctx = CURRENT_SEND.get() or {}
+            OUTBOUND.record_send(
+                scope=scope, target=m.group(2), msg_id=msg_id,
+                text=ctx.get("text") if ctx.get("text") is not None else sent_text,
+                kind=ctx.get("kind") or kind,
+                origin=ctx.get("origin") or "external",
+                decision_id=ctx.get("decision_id"),
+                msg_seq=payload.get("msg_seq"),
+                incoming_msg_id=payload.get("msg_id"),
+                quote_id=(payload.get("message_reference") or {}).get("message_id"),
+            )
+        except Exception:
+            log.debug("记录出站回执失败（继续）", exc_info=True)
+
     try:
         CLIENT.public.qqapi.event_hooks["response"].append(_log_qq_trace)
+        CLIENT.public.qqapi.event_hooks["response"].append(_record_qq_send)
         log.info("QQ 接口 trace 记录已挂上")
     except Exception:
         log.warning("挂 trace 记录失败", exc_info=True)
@@ -2271,6 +2418,7 @@ async def main():
                     CLIENT, group, Path(row[0]),
                     base_url=CONFIG.get("bot", "image_base", fallback=""),
                     public_dir=Path(CONFIG.get("bot", "image_public_dir", fallback="/var/www/images")),
+                    on_sent=_media_send_cb("group", group, None),
                 )
             except qqexc.ModuleError as exc:
                 await report_module_error(exc, "send_api image")

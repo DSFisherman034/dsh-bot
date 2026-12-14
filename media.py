@@ -358,7 +358,8 @@ def publish(path: Path, public_dir: Path) -> bool:
 
 
 async def upload_and_send(client, group: str, path: Path, msg_id: str | None = None,
-                          base_url: str = "", public_dir: Path | None = None) -> bool:
+                          base_url: str = "", public_dir: Path | None = None,
+                          on_sent=None) -> bool:
     """把图发到群里：QQ 的文件接口只收 URL（file_type=1），所以要有个公网地址。"""
     public = client.group.public
     headers = {"Authorization": f"QQBot {public.access_token}"}
@@ -416,6 +417,11 @@ async def upload_and_send(client, group: str, path: Path, msg_id: str | None = N
                 if body.get("err_code"):
                     log.warning("发图失败：%s", json.dumps(body, ensure_ascii=False)[:200])
                     return False
+                if on_sent:
+                    try:
+                        on_sent(body.get("id"), payload)
+                    except Exception:
+                        log.exception("发图回执回调失败（不影响发送）")
                 return True
     except Exception as exc:
         if qqexc is not None and isinstance(exc, qqexc.ModuleError):
