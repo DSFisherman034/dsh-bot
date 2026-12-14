@@ -1,10 +1,11 @@
 """暖场用的"由头"：只从群里长出来的东西里找，不再抓外部新闻。
 
-四个来源，按相关性加权：
+五个来源，按相关性加权：
 1. revisit  群史回访——1-7 天前没下文的问句/待办/承诺，问一句后续
-2. history  挖坟——几小时前某人的一句有意思的话
-3. image    图库配文——挑一张最近没发过的图，配一句当下的吐槽
-4. local    本机状态——负载/内存/磁盘/开机时长（群里有服务器的梗）
+2. openloop 未结话题——群事件记忆里 7~60 天前没下文的约定/问题
+3. history  挖坟——几小时前某人的一句有意思的话
+4. image    图库配文——挑一张最近没发过的图，配一句当下的吐槽
+5. local    本机状态——负载/内存/磁盘/开机时长（群里有服务器的梗）
 
 拿不到合格由头就返回空串：宁可不说，也不要播报新闻。
 """
@@ -28,6 +29,10 @@ BLOCK_WORDS = (
 OPEN_ENDED = (
     "?", "？", "吗", "回头", "明天", "下次", "改天", "试试", "要不要",
     "打算", "准备", "等我", "还没", "什么时候",
+)
+OPEN_LOOP_CUES = (
+    "?", "？", "还没", "后来", "没下文", "没结论", "打算", "准备",
+    "下次", "回头", "要不要", "什么时候", "待确认", "没定",
 )
 
 # 每个群最近用过的由头，避免连着重复
@@ -106,6 +111,30 @@ def _history(group: str, memory) -> list[str]:
     return out[-40:]
 
 
+def _open_loops(group: str, memory) -> list[str]:
+    """7 天前~60 天前、群事件记忆里像没下文的约定/问题。"""
+    try:
+        rows = memory.memories_between(
+            group, older_than=7 * 24 * 3600,
+            newer_than=60 * 24 * 3600, limit=200,
+        )
+    except Exception:
+        return []
+    now = time.time()
+    out = []
+    for ts, _kind, text in rows:
+        text = re.sub(r"\s+", " ", text or "").strip()
+        if len(text) < 10 or len(text) > 160:
+            continue
+        if not _allowed(text):
+            continue
+        if not any(cue in text for cue in OPEN_LOOP_CUES):
+            continue
+        days = int((now - ts) // 86400)
+        out.append(f"{days} 天前群里提到：{text[:90]}——可以顺口问一句后来怎么样了")
+    return out[-40:]
+
+
 def _image(group: str, memory) -> list[str]:
     """图库配文：挑一张图，配一句和当下有关的吐槽。"""
     try:
@@ -151,8 +180,9 @@ def _local(group: str, memory) -> list[str]:
 
 # 权重：群里长出来的优先，本机状态只是偶尔
 SOURCES = (
-    ("revisit", _revisit, 0.50),
-    ("history", _history, 0.25),
+    ("revisit", _revisit, 0.40),
+    ("openloop", _open_loops, 0.15),
+    ("history", _history, 0.20),
     ("image", _image, 0.15),
     ("local", _local, 0.10),
 )

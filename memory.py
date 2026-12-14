@@ -261,6 +261,18 @@ class Memory:
         ).fetchall()
         return list(reversed(rows))
 
+    def memories_between(self, group, older_than=0, newer_than=None, limit=200):
+        """时间窗口内的群记忆（时间正序）；给暖场找 7 天~60 天前的未结话题。"""
+        now = time.time()
+        lo = now - newer_than if newer_than else 0
+        hi = now - older_than
+        rows = self.conn.execute(
+            "SELECT ts, kind, text FROM memories WHERE group_openid=?"
+            " AND ts<=? AND ts>=? ORDER BY ts DESC, id DESC LIMIT ?",
+            (group, hi, lo, limit),
+        ).fetchall()
+        return list(reversed(rows))
+
     # ---------- 长期知识库 ----------
     #
     # 和 memories 的区别：memories 是「什么时候发生了什么」的流水摘要（60 天），
