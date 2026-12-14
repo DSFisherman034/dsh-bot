@@ -87,7 +87,8 @@ class Brain:
     # ---------- 生成一句话 ----------
 
     async def respond(self, rows, task: str = "ambient", who: str = "",
-                      extra: str = "", title: str = "群里的最近聊天") -> str | None:
+                      extra: str = "", title: str = "群里的最近聊天",
+                      meta: dict | None = None) -> str | None:
         system = self.persona()
         rule = TASKS.get(task, TASKS["ambient"]).format(who=who)
         now = datetime.now().strftime("%H:%M")
@@ -104,7 +105,14 @@ class Brain:
             "只输出要发到聊天里的那一句话本身：不要加引号、不要加名字前缀、不要 Markdown、"
             "不要解释你在做什么。决定不说话，就只输出 SKIP。"
         )
+        if meta is not None:
+            meta.update({
+                "system": system, "user": user,
+                "model": self.model, "base_url": self.base_url,
+            })
         raw = await self.complete(system, user)
+        if meta is not None:
+            meta["raw_reply"] = raw
         return self.clean(raw)
 
     def clean(self, raw: str) -> str | None:

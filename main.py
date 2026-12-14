@@ -33,6 +33,7 @@ from qqbot.botsns import QQClient, QQCallbacks, QQIntents  # noqa: E402
 from qqbot.botsns.QQClient import exceptions as qqexc  # noqa: E402
 
 from brain import Brain  # noqa: E402
+from decisions import DecisionLog  # noqa: E402
 from render import QUOTE_CLIP, quoted_author, render_incoming  # noqa: E402
 import knowledge  # noqa: E402
 import material  # noqa: E402
@@ -137,7 +138,9 @@ BRAIN: Brain | None = None
 CLIENT: QQClient | None = None
 BRIDGE: DshBridge | None = None
 KNOWLEDGE: knowledge.Knowledge | None = None
+DECISIONS: DecisionLog | None = None
 LAST_PROMPT_TS: dict[str, float] = {}
+LAST_DECISION_ID: dict[str, str | None] = {}
 # 消息 id 游标：给 DSH 的增量按 id 算，不用本机时间（平台时间慢 1-2 秒会漏消息）
 LAST_SEEN_ID: dict[str, int] = {}
 PENDING_SEEN: dict[str, int] = {}
@@ -452,23 +455,54 @@ async def handle_dc(message):
         except Exception:
             log.exception("读取群上下文失败（私信继续）")
 
-        text = await BRAIN.respond(rows, "dc", who, extra=extra, title="你们的私聊记录")
+        decision_id = f"b-{time.time_ns()}-{group[:8]}"
+        brain_started = time.time()
+        meta = {}
+        try:
+            text = await BRAIN.respond(
+                rows, "dc", who, extra=extra, title="你们的私聊记录", meta=meta
+            )
+        except Exception as exc:
+            log_brain_decision(
+                decision_id, group, "dc", who, meta, brain_started, "",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
         if not text:
+            log_brain_decision(
+                decision_id, group, "dc", who, meta, brain_started, "",
+            )
             return
         text, leaked = strip_meta_leak(text)   # 2026-10-31 思考溢出兜底
         if leaked:
             log.warning("私信回复带自我修改，已截到最终那句: %r", text[:80])
             if not text:
+                log_brain_decision(
+                    decision_id, group, "dc", who, meta, brain_started, "",
+                    extra={"dropped": "meta_leak"},
+                )
                 return
         text, had_src = strip_sources(text)   # 2026-11-03 私聊也不带来源/链接
         if had_src:
             log.info("私信剥掉搜索来源 %s: %r", who[:8], text[:60])
             if not text:
+                log_brain_decision(
+                    decision_id, group, "dc", who, meta, brain_started, "",
+                    extra={"dropped": "sources"},
+                )
                 return
         await asyncio.sleep(_typing_delay(text))
         sent = await send_dc_text(message.author.openid, text)
         if not sent:
+            log_brain_decision(
+                decision_id, group, "dc", who, meta, brain_started, text,
+                extra={"sent": False},
+            )
             return
+        log_brain_decision(
+            decision_id, group, "dc", who, meta, brain_started, text,
+            extra={"sent": True},
+        )
         _record_own(group, sent)
         log.info("私信回复 %s: %s", who, sent[:60])
     except qqexc.ModuleError as exc:
@@ -501,7 +535,7 @@ async def _ambient_round(group):
 
             quote_since = LAST_SEEN_ID.get(group, 0)
             cut_id = MEMORY.max_id(group)
-            text = await ask_dsh(group, ambient_instruction(group))
+            text = await ask_dsh(group, ambient_instruction(group), trigger="ambient")
             if not text:
                 log.info("插话跳过[模型决定不说] group=%s", group[:8])
                 return
@@ -513,7 +547,8 @@ async def _ambient_round(group):
 
             await asyncio.sleep(_typing_delay(text))
             quote = quote_for_ambient(group, quote_since, text)
-            await send_group(group, text, msg_id=None, quote_id=quote, since_id=cut_id)
+            await send_group(group, text, msg_id=None, quote_id=quote, since_id=cut_id,
+                             decision_id=LAST_DECISION_ID.get(group))
     except Exception:
         log.exception("插话回合出错 group=%s", group[:8])
     finally:
@@ -645,22 +680,43 @@ async def reply_group(group, task, who, msg_id=None, message=None):
         with_images = CONFIG.getboolean("dsh", "attach_images", fallback=True)
         quote = quote_for_addressed(group, message)
         text = await ask_dsh(group, f"最后一条是 {who} @ 你，回他一句。", who, message,
-                             with_images=with_images)
+                             with_images=with_images, trigger="addressed")
 
         if not text:  # 只有桥挂了才会走到这里
             rows = MEMORY.recent_messages(group, minutes=90)
             kn = KNOWLEDGE.block(group, "\n".join(c for _a, c, _ts, _b in rows[-10:])) \
                 if KNOWLEDGE is not None else ""
-            text, leaked = strip_meta_leak(
-                await BRAIN.respond(rows, task, who, extra=kn.strip())
-            )
+            fb_decision_id = f"b-{time.time_ns()}-{group[:8]}"
+            fb_started = time.time()
+            fb_meta = {}
+            try:
+                text, leaked = strip_meta_leak(
+                    await BRAIN.respond(
+                        rows, task, who, extra=kn.strip(), meta=fb_meta
+                    )
+                )
+            except Exception as exc:
+                log_brain_decision(
+                    fb_decision_id, group, "addressed_fallback", who,
+                    fb_meta, fb_started, "",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                raise
             if leaked:
                 log.warning("兜底模型带自我修改，已截到最终那句 task=%s: %r", task, str(text)[:80])
+            if text:
+                LAST_DECISION_ID[group] = fb_decision_id
+            log_brain_decision(
+                fb_decision_id, group, "addressed_fallback", who,
+                fb_meta, fb_started, text or "",
+                extra={"fallback": True},
+            )
         if not text:
             log.info("模型选择沉默 task=%s", task)
             return
         await asyncio.sleep(_typing_delay(text))
-        await send_group(group, text, msg_id=msg_id, quote_id=quote, since_id=cut_id)
+        await send_group(group, text, msg_id=msg_id, quote_id=quote, since_id=cut_id,
+                         decision_id=LAST_DECISION_ID.get(group))
 
 
 # ---------------- 发送 ----------------
@@ -809,7 +865,8 @@ async def _send_part(group, part, msg_id, quote, use_md):
             await CLIENT.group.send_message(group, part, msg_id=msg_id)
 
 
-async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> bool:
+async def send_group(group, text, msg_id=None, quote_id=None, since_id=None,
+                     decision_id=None) -> bool:
     """返回是否至少发出了一条；同群发送串行，中途被追问会停掉剩余气泡。"""
     text, had_src = strip_sources(text)   # 2026-11-03 群聊不带搜索来源/链接
     if had_src:
@@ -927,6 +984,19 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None) -> 
         ih = LAST_IMAGES.setdefault(group, [])
         ih.append(1 if sent_image else 0)
         del ih[:-6]
+    if DECISIONS is not None:
+        DECISIONS.write({
+            "kind": "send",
+            "group": group,
+            "decision_id": decision_id,
+            "text": text,
+            "bubbles": len(bubbles),
+            "sent": sent_count,
+            "image": bool(sent_image),
+            "stopped": stopped,
+            "reply_to": msg_id,
+            "quote_id": quote_id,
+        })
     return sent_count > 0
 
 
@@ -1418,7 +1488,7 @@ def clip_for_prompt(text: str, limit: int) -> str:
 
 
 def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
-                     fresh=None) -> str:
+                     fresh=None, meta: dict | None = None) -> str:
     """把增量转录 + 本次任务指令拼成提示词。"""
     if fresh is None:
         fresh = _fresh_rows(group)
@@ -1466,23 +1536,31 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
     if not group_allows_proactive(group):
         mode_block = "本群只能被动回复：只发一条，不要分条。"
     blocks = [
-        now_line,
-        sum_block,
-        mem_block,
-        kn_block,
-        head,
-        CONTEXT_HINT,
-        cross_block,
-        cut_block,
-        instruction,
-        weight_hint(group, fresh),
-        meme_budget_hint(group),
-        bubble_hint(group),
-        image_hint(group),
-        image_library_hint(group),
-        mode_block,
+        ("now", now_line),
+        ("summary", sum_block),
+        ("memory", mem_block),
+        ("knowledge", kn_block),
+        ("recent", head),
+        ("context_hint", CONTEXT_HINT),
+        ("other_groups", cross_block),
+        ("cut_status", cut_block),
+        ("instruction", instruction),
+        ("weight", weight_hint(group, fresh)),
+        ("meme", meme_budget_hint(group)),
+        ("bubble", bubble_hint(group)),
+        ("image", image_hint(group)),
+        ("image_library", image_library_hint(group)),
+        ("mode", mode_block),
     ]
-    return "\n\n".join(b.strip("\n") for b in blocks if b and b.strip()) + "\n"
+    if meta is not None:
+        meta["blocks"] = {
+            name: len(text or "") for name, text in blocks
+            if text and text.strip()
+        }
+        meta["chars"] = sum(meta["blocks"].values())
+    return "\n\n".join(
+        text.strip("\n") for _name, text in blocks if text and text.strip()
+    ) + "\n"
 
 
 def collect_prompt_images(fresh) -> list[tuple[str, bytes]]:
@@ -1670,17 +1748,90 @@ def last_spoke_hint(group: str) -> str:
     return f"\n你 {ago} 秒前刚说过：「{last[0][:40]}」，这次别再重复那个说法或那个话题。"
 
 
+def log_brain_decision(decision_id, group, trigger, who, meta, started,
+                       reply, error="", extra=None):
+    """给私聊/兜底的本地模型调用也记一笔，字段和 DSH 决策对齐。"""
+    if DECISIONS is None:
+        return
+    user_prompt = meta.get("user", "")
+    rec = {
+        "kind": "decision",
+        "id": decision_id,
+        "group": group,
+        "trigger": trigger,
+        "who": who,
+        "incoming_msg_id": None,
+        "path": "brain",
+        "model": meta.get("model") or (BRAIN.model if BRAIN else ""),
+        "base_url": meta.get("base_url", ""),
+        "instruction": "",
+        "prompt": user_prompt,
+        "prompt_chars": len(user_prompt),
+        "prompt_sha1": hashlib.sha1(user_prompt.encode("utf-8")).hexdigest()
+        if user_prompt else "",
+        "blocks": {},
+        "block_chars": 0,
+        "system": meta.get("system", ""),
+        "raw_reply": meta.get("raw_reply", ""),
+        "reply": reply or "",
+        "outcome": "error" if error else ("skip" if not reply else "reply"),
+        "leaked": False,
+        "error": error[:500],
+        "duration_ms": int((time.time() - started) * 1000),
+    }
+    if extra:
+        rec.update(extra)
+    DECISIONS.write(rec)
+
+
 async def ask_dsh(group: str, instruction: str, who: str = "", message=None,
-                  with_images: bool = False) -> str | None:
+                  with_images: bool = False, trigger: str = "unknown") -> str | None:
     """所有"要不要说话、说什么"都问 DSH。返回 None 表示这次不说话。"""
     if BRIDGE is None:
         return None
+    LAST_DECISION_ID[group] = None
+    started = time.time()
+    decision_id = f"{time.time_ns()}-{group[:8]}"
+    meta: dict = {}
+    prompt = ""
+    images: list[tuple[str, bytes]] = []
+    sid = None
+
+    def record(outcome, raw_text="", reply="", error="", leaked=False):
+        if DECISIONS is None:
+            return
+        DECISIONS.write({
+            "kind": "decision",
+            "id": decision_id,
+            "group": group,
+            "trigger": trigger,
+            "who": who,
+            "incoming_msg_id": getattr(message, "id", None) if message else None,
+            "path": "dsh",
+            "model": "dsh:" + CONFIG.get("dsh", "profile", fallback=""),
+            "sid": sid or BRIDGE.sessions.get(group),
+            "instruction": instruction,
+            "prompt": prompt,
+            "prompt_chars": len(prompt),
+            "prompt_sha1": hashlib.sha1(prompt.encode("utf-8")).hexdigest() if prompt else "",
+            "blocks": meta.get("blocks") or {},
+            "block_chars": meta.get("chars", 0),
+            "attached_images": len(images),
+            "raw_reply": raw_text,
+            "reply": reply,
+            "outcome": outcome,
+            "leaked": leaked,
+            "error": error[:500],
+            "duration_ms": int((time.time() - started) * 1000),
+        })
+
     key = f"sid:{group}"
-    await maybe_compact(group)   # 窗口到 50 条先压成摘要，再取本轮增量
-    fresh = _fresh_rows(group)
-    prompt = build_dsh_prompt(group, instruction, who, message, fresh=fresh)
-    images = collect_prompt_images(fresh) if with_images else []
     try:
+        await maybe_compact(group)   # 窗口到 50 条先压成摘要，再取本轮增量
+        fresh = _fresh_rows(group)
+        prompt = build_dsh_prompt(group, instruction, who, message, fresh=fresh,
+                                  meta=meta)
+        images = collect_prompt_images(fresh) if with_images else []
         text = await BRIDGE.prompt(
             group, prompt,
             resume_sid=MEMORY.get_state(key),
@@ -1694,18 +1845,28 @@ async def ask_dsh(group: str, instruction: str, who: str = "", message=None,
         if images:
             log.info("DSH 带图 %s 张（共 %d 字节）group=%s",
                      len(images), sum(len(d) for _m, d in images), group[:8])
-    except Exception:
+    except Exception as exc:
         PENDING_SEEN.pop(group, None)  # 没送进去，下一轮重发这一批
         log.exception("DSH 桥调用失败")
+        record("error", error=f"{type(exc).__name__}: {exc}")
         return None
+    sid = BRIDGE.sessions.get(group)
     if not text:
+        record("empty", sid=sid)
         return None
+    raw_text = text
     text, leaked = strip_meta_leak(text)   # 模型偶尔把"等等/改一下"写进正文
     if leaked:
         log.warning("模型把思考写进正文，已只留最后候选 group=%s: %r",
                     group[:8], text[:80])
-    if text.strip().upper().startswith("SKIP"):
+    if not text:
+        record("empty", raw_text=raw_text, sid=sid, leaked=leaked)
         return None
+    if text.strip().upper().startswith("SKIP"):
+        record("skip", raw_text=raw_text, reply=text, sid=sid, leaked=leaked)
+        return None
+    LAST_DECISION_ID[group] = decision_id
+    record("reply", raw_text=raw_text, reply=text, sid=sid, leaked=leaked)
     return text
 
 
@@ -1908,7 +2069,7 @@ async def _maybe_warmup(group: str):
     instruction = (HEARTBEAT_INSTRUCTION + last_spoke_hint(group)
                    + f"\n\n手上的由头：\n{stuff}")
     cut_id = MEMORY.max_id(group)
-    text = await ask_dsh(group, instruction)
+    text = await ask_dsh(group, instruction, trigger="heartbeat")
     if not text:
         st["last_ts"] = now - cooldown + 1800
         _save_warm_state(group, st)
@@ -1916,7 +2077,8 @@ async def _maybe_warmup(group: str):
         return
 
     await asyncio.sleep(_typing_delay(text))
-    ok = await send_group(group, text, msg_id=None, since_id=cut_id)
+    ok = await send_group(group, text, msg_id=None, since_id=cut_id,
+                          decision_id=LAST_DECISION_ID.get(group))
     if ok:
         st["last_ts"] = now
         st["count"] = int(st.get("count", 0) or 0) + 1
@@ -1968,10 +2130,11 @@ async def start_bridge():
 # ---------------- 启动 ----------------
 
 async def main():
-    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY, KNOWLEDGE
+    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY, KNOWLEDGE, DECISIONS
 
     CONFIG = configparser.ConfigParser()
     CONFIG.read(BASE_DIR / "config.ini", encoding="utf-8")
+    DECISIONS = DecisionLog(BASE_DIR / "logs" / "decisions.jsonl")
 
     appid = CONFIG.get("bot", "appid").strip()
     appsecret = CONFIG.get("bot", "appsecret").strip()

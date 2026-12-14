@@ -29,13 +29,15 @@ class TurnLockTest(unittest.IsolatedAsyncioTestCase):
         })
         events = []
 
-        async def fake_ask(group, instruction, who="", message=None, with_images=False):
+        async def fake_ask(group, instruction, who="", message=None,
+                           with_images=False, trigger="unknown"):
             events.append(("ask", who, "start"))
             await asyncio.sleep(0.03)
             events.append(("ask", who, "end"))
             return f"回-{who}"
 
-        async def fake_send(group, text, msg_id=None, quote_id=None, since_id=None):
+        async def fake_send(group, text, msg_id=None, quote_id=None, since_id=None,
+                            decision_id=None):
             events.append(("send", text, "start"))
             await asyncio.sleep(0.03)
             events.append(("send", text, "end"))
