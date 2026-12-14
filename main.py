@@ -33,6 +33,7 @@ from qqbot.botsns import QQClient, QQCallbacks, QQIntents  # noqa: E402
 from qqbot.botsns.QQClient import exceptions as qqexc  # noqa: E402
 
 from brain import Brain  # noqa: E402
+from archive_recall import ArchiveRecall  # noqa: E402
 from decisions import DecisionLog  # noqa: E402
 from render import QUOTE_CLIP, quoted_author, render_incoming  # noqa: E402
 import knowledge  # noqa: E402
@@ -139,6 +140,7 @@ CLIENT: QQClient | None = None
 BRIDGE: DshBridge | None = None
 KNOWLEDGE: knowledge.Knowledge | None = None
 DECISIONS: DecisionLog | None = None
+ARCHIVE_RECALL: ArchiveRecall | None = None
 LAST_PROMPT_TS: dict[str, float] = {}
 LAST_DECISION_ID: dict[str, str | None] = {}
 LAST_DECISION_OUTCOME: dict[str, str] = {}
@@ -1532,6 +1534,8 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
     # 长期知识库：每次现查数据库，查完即用；相关度按这一批新消息算。
     kn_query = "\n".join(c for _a, c, _ts, b in fresh[-10:] if not b)
     kn_block = KNOWLEDGE.block(group, kn_query) if KNOWLEDGE is not None else ""
+    archive_block = ARCHIVE_RECALL.block(group, fresh, instruction) \
+        if ARCHIVE_RECALL is not None else ""
     # 只保留每轮会变的东西。固定的输出格式/彩色字/表情包玩法在 agent/AGENTS.md，
     # 不再每轮重发一遍（2026-11-30 用户：随消息发的提示词太长）。
     mode_block = ""
@@ -1542,6 +1546,7 @@ def build_dsh_prompt(group: str, instruction: str, who: str = "", message=None,
         ("summary", sum_block),
         ("memory", mem_block),
         ("knowledge", kn_block),
+        ("archive_recall", archive_block),
         ("recent", head),
         ("context_hint", CONTEXT_HINT),
         ("other_groups", cross_block),
@@ -2134,11 +2139,18 @@ async def start_bridge():
 # ---------------- 启动 ----------------
 
 async def main():
-    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY, KNOWLEDGE, DECISIONS
+    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY, KNOWLEDGE, DECISIONS, ARCHIVE_RECALL
 
     CONFIG = configparser.ConfigParser()
     CONFIG.read(BASE_DIR / "config.ini", encoding="utf-8")
     DECISIONS = DecisionLog(BASE_DIR / "logs" / "decisions.jsonl")
+    if CONFIG.getboolean("recall", "enabled", fallback=True):
+        ARCHIVE_RECALL = ArchiveRecall(
+            CONFIG.get("recall", "db_path", fallback="~/dsh/inspect/inspect.db"),
+            limit=CONFIG.getint("recall", "limit", fallback=5),
+            snippet_chars=CONFIG.getint("recall", "snippet_chars", fallback=160),
+        )
+        log.info("档案馆只读回查：%s", ARCHIVE_RECALL.path)
 
     appid = CONFIG.get("bot", "appid").strip()
     appsecret = CONFIG.get("bot", "appsecret").strip()
