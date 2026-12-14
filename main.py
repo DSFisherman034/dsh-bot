@@ -1904,7 +1904,7 @@ async def ask_dsh(group: str, instruction: str, who: str = "", message=None,
     images: list[tuple[str, bytes]] = []
     sid = None
 
-    def record(outcome, raw_text="", reply="", error="", leaked=False):
+    def record(outcome, raw_text="", reply="", error="", leaked=False, sid=None):
         LAST_DECISION_OUTCOME[group] = outcome
         if DECISIONS is None:
             return
