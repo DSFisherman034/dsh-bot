@@ -141,6 +141,7 @@ KNOWLEDGE: knowledge.Knowledge | None = None
 DECISIONS: DecisionLog | None = None
 LAST_PROMPT_TS: dict[str, float] = {}
 LAST_DECISION_ID: dict[str, str | None] = {}
+LAST_DECISION_OUTCOME: dict[str, str] = {}
 # 消息 id 游标：给 DSH 的增量按 id 算，不用本机时间（平台时间慢 1-2 秒会漏消息）
 LAST_SEEN_ID: dict[str, int] = {}
 PENDING_SEEN: dict[str, int] = {}
@@ -682,7 +683,8 @@ async def reply_group(group, task, who, msg_id=None, message=None):
         text = await ask_dsh(group, f"最后一条是 {who} @ 你，回他一句。", who, message,
                              with_images=with_images, trigger="addressed")
 
-        if not text:  # 只有桥挂了才会走到这里
+        if not text and (BRIDGE is None or LAST_DECISION_OUTCOME.get(group) == "error"):
+            # 只有桥挂了才用本地模型兜底；DSH 主动 SKIP/空回复是它的决定，别再补一嘴
             rows = MEMORY.recent_messages(group, minutes=90)
             kn = KNOWLEDGE.block(group, "\n".join(c for _a, c, _ts, _b in rows[-10:])) \
                 if KNOWLEDGE is not None else ""
@@ -1788,6 +1790,7 @@ async def ask_dsh(group: str, instruction: str, who: str = "", message=None,
                   with_images: bool = False, trigger: str = "unknown") -> str | None:
     """所有"要不要说话、说什么"都问 DSH。返回 None 表示这次不说话。"""
     if BRIDGE is None:
+        LAST_DECISION_OUTCOME[group] = "no_bridge"
         return None
     LAST_DECISION_ID[group] = None
     started = time.time()
@@ -1798,6 +1801,7 @@ async def ask_dsh(group: str, instruction: str, who: str = "", message=None,
     sid = None
 
     def record(outcome, raw_text="", reply="", error="", leaked=False):
+        LAST_DECISION_OUTCOME[group] = outcome
         if DECISIONS is None:
             return
         DECISIONS.write({
