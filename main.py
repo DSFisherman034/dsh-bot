@@ -525,6 +525,10 @@ def _looks_like_followup(rows, last_bot_ts) -> bool:
     content = last_other[1] or ""
     if _quotes_someone_else(content):
         return False
+    # 明确 @ 的是别人：即使句子里有问号、或是「对/嗯」，也不是在接我们。
+    # 这个判断必须在「像在问我们」之前，否则刚说完话的 180 秒内会被误当成追问。
+    if _addressed_to_others(content):
+        return False
     # 「对」「嗯」「？」这种：如果你上一句是在问，那它就是在答你——别用冷却挡掉，也别不理。
     if _is_bare_ack(content) or _is_punct_only(content):
         return _last_bot_asked(rows)
