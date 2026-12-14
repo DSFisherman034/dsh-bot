@@ -15,10 +15,15 @@
 | `main.py` | 编排：收消息、判断要不要理、发回复、心跳 | 要 |
 | `brain.py` | 提示词组装 + LLM 调用 + 输出清洗 | 要 |
 | `memory.py` | SQLite 群聊流水（7 天）、群事件记忆（60 天）、长期知识库与每群状态 | 要 |
-| `knowledge.py` | 长期知识库：qwen3.7-flash 增量抽取，模型自动 add/update/delete，按相关度注入 | 要 |
+| `knowledge.py` | 长期知识库：qwen3.7-flash 增量抽取，模型自动 add/update/软作废，按相关度注入 | 要 |
+| `archive_recall.py` | 只读查档案馆（inspect.db）本群旧消息，翻旧账时注入短片段 | 要 |
+| `decisions.py` | 决策账本：每轮模型调用与发送结果写 JSONL（`logs/decisions.jsonl`） | 要 |
+| `outbound.py` | 出站消息回执/撤回账本（`logs/message_events.jsonl`） | 要 |
+| `tools/replay_models.py` | 离线回放：抽真实轮次给 1017/1214 同 prompt 对照 | 不要 |
+| `tests/` | 纯本地单测（不调模型、不碰生产库） | 不要 |
 | `seqretry.py` | 40054005 的同 seq 重试：回放 botsns 上一次真发出去的 (msg_id, msg_seq) | 要 |
 | `markup.py` | 彩色字规范化：`$\textcolor{#RRGGBB}{…}$` → QQ markdown 能渲染的写法 | 要 |
-| `agent/AGENTS.md` | **主路径人设与输出纪律**（@/插话走 DSH，心跳暂时关闭，下一轮自动生效） | 不要 |
+| `agent/AGENTS.md` | **主路径人设与输出纪律**（@/插话/暖场走 DSH，下一轮自动生效） | 不要 |
 | `persona.md` | 兜底人设（DSH 桥挂掉时的本地模型、私信；改了立即生效） | 不要 |
 | `config.ini` | 凭据、模型、行为参数 | 要 |
 | `data.db` | 运行时数据库（自动创建，别手动改） | — |
@@ -65,7 +70,22 @@ warmup_cooldown = 10800     ; 两次暖场最小间隔
 warmup_daily_max = 3        ; 每群每天最多几次
 warmup_miss_stop = 2        ; 连着几次没人接就静默
 warmup_silent = 86400       ; 静默多久
+recall_window_seconds = 100 ; [[recall]] 最多往回找多少秒（平台硬限制 120）
 max_reply_chars = 300
+```
+
+```ini
+[chat]
+; 私聊/兜底/摘要；默认官方 API 的 deepseek-flash（1214）
+base_url = https://api.deepseek.com
+model = deepseek-flash
+api_key =                  ; 留空复用 [dsh] api_key
+
+[recall]
+enabled = true
+db_path = ~/dsh/inspect/inspect.db   ; 档案馆只读连接
+limit = 5
+snippet_chars = 160
 ```
 
 ```ini
@@ -80,15 +100,21 @@ max_entries = 200       ; 单群最多抽多少条（也是抽取时给模型的
 ```
 
 知识库按群隔离；`knowledge` 表字段是 `id/group_openid/content/source/ts/updated_ts`，
-`source=manual` 是手动写的，`auto` 是 qwen 抽的。抽取游标在 `state` 的 `kn:<群>`。
-**这是长期记忆，不跟 `messages` 一起清**；只在用户手动删时消失。
+外加 `status/source_msg_ids/source_authors/extracted_ts`。`source=manual` 是手动写的，
+`auto` 是 qwen 抽的；删除现在是 `status=superseded`（留底、不再注入），出处会跟着条目录进去。
+抽取游标在 `state` 的 `kn:<群>`。**这是长期记忆，不跟 `messages` 一起清**。
 
-**想让它更活跃**：调小 `ambient_debounce`（5）；心跳先关着，等新的话题机制。
+**回看与留痕**：模型可另起一行写 `[[recall]]`（可带原因）撤回自己最近一条；出站 id/撤回
+记在 `logs/message_events.jsonl`，档案馆按群/文本/时间标「已撤回」。每轮模型调用与发送结果
+记在 `logs/decisions.jsonl`。消息里出现「上次/之前/还记得…」时，会只读查档案馆本群原文，
+取最多 5 条短片段注入；查不到/群映射不明就不注入。
+
+**想让它更活跃**：调小 `ambient_debounce`（5），暖场由 `heartbeat_enabled` 控制。
 **想让它更安静**：调大 `ambient_debounce`，或把 `reply_policy` 改成 `mention_only`（只回 @）。
 
 ## 调人设
 
-主路径（@、插话都走 DSH；心跳暂时关闭）的人设在 `agent/AGENTS.md`，改完**下一轮自动生效**，不用重启——
+主路径（@、插话、暖场都走 DSH）的人设在 `agent/AGENTS.md`，改完**下一轮自动生效**，不用重启——
 DSH 每次请求前会重新读工作区的 AGENTS.md，把变更注入会话。
 
 `persona.md` 只剩兜底作用：DSH 桥挂掉时的本地模型、以及私信回复。它每次调用都查 mtime，改完立即生效。
@@ -126,7 +152,7 @@ tail -f /opt/dsh-bot/logs/dsh-bot.log    # 收发原始记录（含 msg_id / msg
 
 ```bash
 cd ~/dsh/dsh-bot
-sudo install -o dsfisherman -g dsfisherman -m 644 main.py brain.py memory.py knowledge.py textfix.py markup.py faces.py material.py media.py seqretry.py dshbridge.py render.py rawhook.py persona.md README.md CHANGELOG.md /opt/dsh-bot/
+sudo install -o dsfisherman -g dsfisherman -m 644 main.py brain.py memory.py knowledge.py archive_recall.py decisions.py outbound.py textfix.py markup.py faces.py material.py media.py seqretry.py dshbridge.py render.py rawhook.py persona.md README.md CHANGELOG.md /opt/dsh-bot/
 sudo install -o dsfisherman -g dsfisherman -m 600 config.ini /opt/dsh-bot/config.ini
 sudo install -o dsfisherman -g dsfisherman -m 600 agent/AGENTS.md /opt/dsh-bot/agent/AGENTS.md
 sudo systemctl restart dsh-bot
@@ -214,7 +240,7 @@ curl -s localhost:3704/debug_reply -H "x-token: $TOKEN" -H 'Content-Type: applic
 ## 已知问题 / 待办
 
 - 群名片/群名拿不到，只能用 openid 前 8 位做标识。
-- 长期记忆只有 7 天流水，没有摘要；聊久了它会忘掉早期内容。
+- `messages` 只留 7 天；更长的记忆靠 `memories`（60 天）、`knowledge`（长期）和档案馆原文。
 
 ## 开发约定
 
