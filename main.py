@@ -145,6 +145,20 @@ LAST_BUBBLES: dict[str, list[int]] = {}
 LAST_IMAGES: dict[str, list[int]] = {}
 LAST_CUT: dict[str, tuple[int, int]] = {}
 GROUP_SEND_LOCKS: dict[str, asyncio.Lock] = {}
+GROUP_TURN_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def group_turn_lock(group: str) -> asyncio.Lock:
+    """每群一把决策锁：一轮从取增量、建 prompt 到发完、游标落定都串行。
+
+    之前只有 DshBridge.prompt 里一把锁，取增量/改游标都在锁外；@ 回复和
+    插话回合同时进来时，可能把同一批消息喂两遍，或互相 pop 掉待确认游标。
+    """
+    lock = GROUP_TURN_LOCKS.get(group)
+    if lock is None:
+        lock = asyncio.Lock()
+        GROUP_TURN_LOCKS[group] = lock
+    return lock
 
 # 上下文滚动压缩：本群会话窗口攒到 50 条（含机器人自己的发言）就把最早 30 条
 # 压成摘要，只留最近 20 条原文；压缩后清掉 DSH 会话，下一轮用「摘要 + 20 条」重开。
@@ -455,26 +469,27 @@ async def _ambient_round(group):
     started = time.time()
     try:
         await asyncio.sleep(debounce)
-        reason = ambient_skip_reason(group)
-        if reason:
-            log.info("插话不开口[%s] group=%s", reason, group[:8])
-            return
+        async with group_turn_lock(group):
+            reason = ambient_skip_reason(group)
+            if reason:
+                log.info("插话不开口[%s] group=%s", reason, group[:8])
+                return
 
-        quote_since = LAST_SEEN_ID.get(group, 0)
-        cut_id = MEMORY.max_id(group)
-        text = await ask_dsh(group, ambient_instruction(group))
-        if not text:
-            log.info("插话跳过[模型决定不说] group=%s", group[:8])
-            return
-        # 这轮等模型的时候，@ 回复可能已经把同一批消息回过了：别再回第二遍。
-        last = MEMORY.last_bot_message(group)
-        if last and last[1] > started:
-            log.info("插话放弃[这轮期间已经回过话] group=%s", group[:8])
-            return
+            quote_since = LAST_SEEN_ID.get(group, 0)
+            cut_id = MEMORY.max_id(group)
+            text = await ask_dsh(group, ambient_instruction(group))
+            if not text:
+                log.info("插话跳过[模型决定不说] group=%s", group[:8])
+                return
+            # 这轮等模型的时候，@ 回复可能已经把同一批消息回过了：别再回第二遍。
+            last = MEMORY.last_bot_message(group)
+            if last and last[1] > started:
+                log.info("插话放弃[这轮期间已经回过话] group=%s", group[:8])
+                return
 
-        await asyncio.sleep(_typing_delay(text))
-        quote = quote_for_ambient(group, quote_since, text)
-        await send_group(group, text, msg_id=None, quote_id=quote, since_id=cut_id)
+            await asyncio.sleep(_typing_delay(text))
+            quote = quote_for_ambient(group, quote_since, text)
+            await send_group(group, text, msg_id=None, quote_id=quote, since_id=cut_id)
     except Exception:
         log.exception("插话回合出错 group=%s", group[:8])
     finally:
@@ -600,27 +615,28 @@ def ambient_instruction(group: str) -> str:
 
 
 async def reply_group(group, task, who, msg_id=None, message=None):
-    # 被 @ 时才把图本身交给 DSH：它真的能看，插话/暖场就够了文字描述
-    cut_id = MEMORY.max_id(group)
-    with_images = CONFIG.getboolean("dsh", "attach_images", fallback=True)
-    quote = quote_for_addressed(group, message)
-    text = await ask_dsh(group, f"最后一条是 {who} @ 你，回他一句。", who, message,
-                         with_images=with_images)
+    async with group_turn_lock(group):
+        # 被 @ 时才把图本身交给 DSH：它真的能看，插话/暖场就够了文字描述
+        cut_id = MEMORY.max_id(group)
+        with_images = CONFIG.getboolean("dsh", "attach_images", fallback=True)
+        quote = quote_for_addressed(group, message)
+        text = await ask_dsh(group, f"最后一条是 {who} @ 你，回他一句。", who, message,
+                             with_images=with_images)
 
-    if not text:  # 只有桥挂了才会走到这里
-        rows = MEMORY.recent_messages(group, minutes=90)
-        kn = KNOWLEDGE.block(group, "\n".join(c for _a, c, _ts, _b in rows[-10:])) \
-            if KNOWLEDGE is not None else ""
-        text, leaked = strip_meta_leak(
-            await BRAIN.respond(rows, task, who, extra=kn.strip())
-        )
-        if leaked:
-            log.warning("兜底模型带自我修改，已截到最终那句 task=%s: %r", task, str(text)[:80])
-    if not text:
-        log.info("模型选择沉默 task=%s", task)
-        return
-    await asyncio.sleep(_typing_delay(text))
-    await send_group(group, text, msg_id=msg_id, quote_id=quote, since_id=cut_id)
+        if not text:  # 只有桥挂了才会走到这里
+            rows = MEMORY.recent_messages(group, minutes=90)
+            kn = KNOWLEDGE.block(group, "\n".join(c for _a, c, _ts, _b in rows[-10:])) \
+                if KNOWLEDGE is not None else ""
+            text, leaked = strip_meta_leak(
+                await BRAIN.respond(rows, task, who, extra=kn.strip())
+            )
+            if leaked:
+                log.warning("兜底模型带自我修改，已截到最终那句 task=%s: %r", task, str(text)[:80])
+        if not text:
+            log.info("模型选择沉默 task=%s", task)
+            return
+        await asyncio.sleep(_typing_delay(text))
+        await send_group(group, text, msg_id=msg_id, quote_id=quote, since_id=cut_id)
 
 
 # ---------------- 发送 ----------------
@@ -1900,7 +1916,8 @@ async def heartbeat_loop():
         await asyncio.sleep(interval)
         for group in MEMORY.known_groups():
             try:
-                await _maybe_warmup(group)
+                async with group_turn_lock(group):
+                    await _maybe_warmup(group)
             except Exception:
                 log.exception("暖场出错 group=%s", group[:8])
 
