@@ -7,8 +7,8 @@
 这里的策略：
 - @ 渲染成 `@名字(openid)`，保留 id，模型想 @ 谁时可以直接用；
 - 引用渲染成 `[引用：…]` 前缀（botsns 已解析成 `message.quote`，120 字截断、折成一行）；
-  引用的是图片时 botsns 只给出空 content、附件在原始包里，调用方（main.quote_prefix）
-  可以算好引用块用 `quote_text=` 传进来，这里只负责拼；
+  引用的是图片时 content 为空：新版 botsns 把附件放在 `quote.attachments`，旧版只在原始包里，
+  调用方（main.quote_prefix）算好引用块用 `quote_text=` 传进来，这里只负责拼；
 - 表情渲染成 `[表情:名字＝🙂]`（对照表在 faces.py，QQ 黄豆表情光看名字看不懂）；
   单独发的「超级表情」（faceType=3）渲染成 `[超级表情:…]`；图片渲染成 `[图片]`；
 - ark 只有确认是 bilibili 才去解析，失败或非 bilibili 一律留一个 `[卡片]` 占位，绝不吞内容。

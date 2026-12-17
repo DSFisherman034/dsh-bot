@@ -1,7 +1,8 @@
 """图片：下载、去重、归一化、描述、发送。
 
 为什么要自己写：
-- botsns 的 `upload_file()` 是个空函数（pass），所以它发不了图；
+- 发图走 botsns 的分片上传（`Group.send_message(file_type="image", file_content=...)`），
+  不用再把图推到 nginx、让 QQ 通过公网 URL 来抓；
 - 入站图片需要"看懂"：一路是本地多模态模型描述成文字（给转录与本地模型兜底），
   一路是把图本身作为 ACP image block 交给 DSH（那边真的能看）。
 
@@ -22,7 +23,6 @@
 import base64
 import hashlib
 import io
-import shutil
 import asyncio
 import json
 import logging
@@ -340,94 +340,28 @@ async def embed_texts(texts: list[str], base_url: str, api_key: str, model: str,
         return None
 
 
-def publish(path: Path, public_dir: Path) -> bool:
-    """把图复制到 nginx 的静态目录，并保证 nginx 能读（644）。"""
+async def upload_and_send(client, group: str, path: Path,
+                          msg_id: str | None = None) -> bool:
+    """用 botsns 的分片上传把图发到群里，不再依赖公网 URL。
+
+    old 路线是 `POST /v2/groups/{g}/files` 让 QQ 来抓 img.rantindom.com，
+    有 10 秒抓取超时 / 40034003 / 40093007 这些偶发失败；现在直接
+    `Group.send_message(file_type="image", file_content=...)`：botsns 会走
+    upload_prepare → 分片 PUT → merge，再把 file_info 发成 msg_type=7。
+    出站回执由 qqapi 的 response hook 记，调用方负责在这之前设置 CURRENT_SEND
+    上下文（`main.py` 两处发图都这么做了）。
+    """
     try:
-        public_dir.mkdir(parents=True, exist_ok=True)
-        dst = public_dir / path.name
-        if dst.resolve() == path.resolve():
-            path.chmod(0o644)
-            return True  # 已经在静态目录里（正常情况：图片就落在 nginx root 下）
-        if not dst.exists():
-            shutil.copy2(path, dst)
-        dst.chmod(0o644)
+        file_content = path.read_bytes()
+        await client.group.send_message(
+            group_openid=group,
+            content="",
+            file_type="image",
+            file_content=file_content,
+            file_name=path.name,
+            msg_id=msg_id,
+        )
         return True
-    except Exception:
-        log.exception("复制到静态目录失败")
-        return False
-
-
-async def upload_and_send(client, group: str, path: Path, msg_id: str | None = None,
-                          base_url: str = "", public_dir: Path | None = None,
-                          on_sent=None) -> bool:
-    """把图发到群里：QQ 的文件接口只收 URL（file_type=1），所以要有个公网地址。"""
-    public = client.group.public
-    headers = {"Authorization": f"QQBot {public.access_token}"}
-    try:
-        if True:
-            if public_dir is not None:
-                if not publish(path, public_dir):
-                    log.warning("图片发布失败，发图中止：%s", path)
-                    return False
-            image_url = f"{base_url.rstrip('/')}/{path.name}"
-            log.info("发图 URL: %r (base=%r)", image_url, base_url)
-            async with httpx.AsyncClient(timeout=60.0) as http:
-                # QQ 抓公网图有约 10 秒超时（40034003 富媒体文件上传超时）。
-                # 图大时偶尔刚好卡在边缘，超时了再给一次机会；此时还没消耗 msg_seq，重试安全。
-                up = None
-                for attempt in range(2):
-                    up = await http.post(
-                        f"{public.qqapi.base_url}/v2/groups/{group}/files",
-                        headers=headers,
-                        json={"file_type": 1, "url": image_url, "srv_send_msg": False},
-                    )
-                    if up.status_code == 200:
-                        break
-                    if attempt == 0 and "40034003" in up.text:
-                        log.warning("上传超时，2 秒后重试一次：%s", up.text[:160])
-                        await asyncio.sleep(2.0)
-                        continue
-                    log.warning("上传失败 %s: %s", up.status_code, up.text[:300])
-                    return False
-                if up is None or up.status_code != 200:
-                    return False
-                info = up.json()
-                file_info = info.get("file_info")
-                if not file_info:
-                    log.warning("上传没拿到 file_info：%s", json.dumps(info, ensure_ascii=False)[:200])
-                    return False
-
-                # 被动回复优先用当前消息的 id，否则走可用 id 队列；
-                # 新版 botsns 把池子挪到 data_manager 并删了 get_seq_of_an_id。
-                alloc = getattr(client, "data_manager", None)
-                if not callable(getattr(alloc, "get_an_available_id", None)):
-                    alloc = public
-                msg_seq = None
-                if msg_id is not None and callable(
-                        getattr(alloc, "get_seq_of_an_id", None)):
-                    msg_seq = alloc.get_seq_of_an_id(msg_id, group)
-                else:
-                    msg_id, msg_seq = alloc.get_an_available_id(group_openid=group)
-
-                payload = {"msg_type": 7, "media": {"file_info": file_info}, "content": ""}
-                if msg_id is not None and msg_seq is not None:
-                    payload["msg_id"] = msg_id
-                    payload["msg_seq"] = msg_seq
-
-                send = await http.post(
-                    f"{public.qqapi.base_url}/v2/groups/{group}/messages",
-                    headers=headers, json=payload,
-                )
-                body = send.json()
-                if body.get("err_code"):
-                    log.warning("发图失败：%s", json.dumps(body, ensure_ascii=False)[:200])
-                    return False
-                if on_sent:
-                    try:
-                        on_sent(body.get("id"), payload)
-                    except Exception:
-                        log.exception("发图回执回调失败（不影响发送）")
-                return True
     except Exception as exc:
         if qqexc is not None and isinstance(exc, qqexc.ModuleError):
             raise  # 库写错：交给调用方 report_module_error，别当成普通发图失败吞掉

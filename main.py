@@ -253,25 +253,42 @@ async def describe_image(h: str, path: Path) -> tuple[str, str]:
     return kind, desc
 
 
-async def quote_prefix(message, group: str) -> str | None:
-    """被引用的图片消息：补成 `[引用：谁的图：画了什么]`，拿不到就返回 None。
+def _att_get(att, key):
+    """附件既可能是 dict（原始 webhook），也可能是 botsns 的对象。"""
+    if isinstance(att, dict):
+        return att.get(key)
+    return getattr(att, key, None)
 
-    botsns 的 quote 只有 id/content；图片消息的 content 是空的，附件在原始包里
-    （rawhook.py 抄了一份）。原图下下来按哈希复用图库描述，再按哈希反查是谁发的——
-    模型看到「Silverbird 发的图：手机系统设置…」就不会把「你强开了吗」当成问自己。
+
+async def quote_prefix(message, group: str) -> str | None:
+    """被引用的图片消息：补成 `[引用：谁的图：画了什么|h=xxxxxxxx]`，拿不到就返回 None。
+
+    botsns 2026-12-17 起把引用消息的附件挂到了 `quote.attachments`；旧版只有
+    id/content，附件得靠 rawhook.py 从原始 webhook 包里抄。两条路都留着：
+    新版有 attachments 就直接用，没有就退回 raw hook。
+    原图下下来按哈希复用图库描述，再按哈希反查是谁发的——模型看到
+    「Silverbird 发的图：手机系统设置…」就不会把「你强开了吗」当成问自己。
+    末尾带 `|h=` 标记，`collect_prompt_images` 会把引用图也作为 image block
+    交给 DSH（不只是文字描述）。
     """
     quote = getattr(message, "quote", None)
     if not quote or not getattr(quote, "id", None):
         return None
-    raw = rawhook.take(message.id)
     if (getattr(quote, "content", "") or "").strip():
         return None                     # 有文字：文本引用交给 render，不折腾
+    atts = list(getattr(quote, "attachments", None) or [])
+    if not atts:
+        raw = rawhook.take(message.id)
+        atts = rawhook.quoted_attachments(raw, quote.id)
     try:
-        for att in rawhook.quoted_attachments(raw, quote.id):
-            ctype = (att.get("content_type") or "").lower()
+        for att in atts:
+            ctype = (_att_get(att, "content_type") or "").lower()
             if ctype and not ctype.startswith("image/"):
                 continue
-            got = await media.download(att["url"], IMAGES_DIR)
+            url = _att_get(att, "url")
+            if not url:
+                continue
+            got = await media.download(url, IMAGES_DIR)
             if not got:
                 continue
             h, path = got
@@ -283,7 +300,8 @@ async def quote_prefix(message, group: str) -> str | None:
             log.info("引用图片 %s：%s h=%s（%s）", "已知作者" if author else "作者未知",
                      author or "?", h[:8], kind)
             who = f"{author} 发的图" if author else "一张图"
-            return f"[引用：{who}{'：' + desc if desc else ''}]"
+            body = f"{who}{'：' + desc if desc else ''}"
+            return f"[引用：{body}|h={h[:8]}]"
     except Exception:
         # 引用补不出来就退回占位，别把整条消息搞丢
         log.exception("解析引用图片失败，退回占位")
@@ -927,11 +945,9 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None,
                 if m:
                     row = await resolve_image(m.group(1), exclude=recent_images(group))
                     if row:
-                        ok_img = await media.upload_and_send(
-                            CLIENT, group, Path(row[0]), msg_id=msg_id,
-                            base_url=CONFIG.get("bot", "image_base", fallback=""),
-                            public_dir=Path(CONFIG.get("bot", "image_public_dir", fallback="/var/www/images")),
-                            on_sent=_media_send_cb("group", group, decision_id),
+                        ok_img = await send_group_image(
+                            group, Path(row[0]), msg_id=msg_id,
+                            decision_id=decision_id,
                         )
                         if ok_img:
                             sent_count += 1
@@ -1027,20 +1043,18 @@ def _record_own(group, text):
     )
 
 
-def _media_send_cb(scope: str, target: str, decision_id: str | None):
-    """media 自己开 httpx client，不走 qqapi 的 response hook；发图成功时补记。"""
-    def cb(msg_id, payload):
-        if OUTBOUND is None or not msg_id:
-            return
-        ref = (payload or {}).get("message_reference") or {}
-        OUTBOUND.record_send(
-            scope=scope, target=target, msg_id=msg_id, text="", kind="image",
-            origin="model" if decision_id else "external",
-            decision_id=decision_id, msg_seq=(payload or {}).get("msg_seq"),
-            incoming_msg_id=(payload or {}).get("msg_id"),
-            quote_id=ref.get("message_id"), ts=time.time(),
-        )
-    return cb
+async def send_group_image(group: str, path: Path, msg_id: str | None = None,
+                           decision_id: str | None = None) -> bool:
+    """发一张图。出站 id 由 qqapi 的 response hook 记，这里负责把上下文摆好。"""
+    token = CURRENT_SEND.set({
+        "scope": "group", "target": group, "text": "", "kind": "image",
+        "decision_id": decision_id,
+        "origin": "model" if decision_id else "external",
+    })
+    try:
+        return await media.upload_and_send(CLIENT, group, path, msg_id=msg_id)
+    finally:
+        CURRENT_SEND.reset(token)
 
 
 async def recall_last_sent(scope: str, target: str, decision_id: str | None,
@@ -2412,12 +2426,7 @@ async def main():
             if not row:
                 return {"ok": False, "error": "image not found"}
             try:
-                ok = await media.upload_and_send(
-                    CLIENT, group, Path(row[0]),
-                    base_url=CONFIG.get("bot", "image_base", fallback=""),
-                    public_dir=Path(CONFIG.get("bot", "image_public_dir", fallback="/var/www/images")),
-                    on_sent=_media_send_cb("group", group, None),
-                )
+                ok = await send_group_image(group, Path(row[0]))
             except qqexc.ModuleError as exc:
                 await report_module_error(exc, "send_api image")
                 return {"ok": False, "error": "botsns 库错误（详见日志/私信）",

@@ -1,10 +1,13 @@
-"""抄一份 webhook 原始包：botsns 模板里丢掉的字段从这里补。
+"""抄一份 webhook 原始包：旧版 botsns 模板里丢掉的引用附件从这里补。
 
 botsns 的 `_GroupMessageTemplate` 只把 quote 的 `msg_idx` / `content` 传出来。
 被引用的**图片**消息 `content` 是空串，图在 `msg_elements[0].attachments` 里，
 dsh-bot 拿不到——渲染出来就只剩一句「你强开了吗」，模型会以为在问自己
 （2026-11-14 08:36 实例：深海渔民引用 Silverbird 的截图问「你强开了吗」，
 鱼回「我哪来的号」）。
+
+2026-12-17 起新版 botsns 把引用附件挂到 `quote.attachments`，`main.quote_prefix`
+优先用它；这里保留作旧版兼容（没有该字段时退回来抄原始包）。
 
 这里用纯 ASGI 中间件旁路复制请求体（只是多读一份，不改动下游怎么读），
 解析后按 `d["id"]` 暂存；`main.quote_prefix` 用 `message.id` 取回原始包，

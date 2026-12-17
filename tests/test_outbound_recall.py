@@ -12,6 +12,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import main  # noqa: E402
+import media  # noqa: E402
 from outbound import OutboundLog  # noqa: E402
 
 
@@ -33,6 +34,15 @@ class _FakeDC:
 class _FakeClient:
     def __init__(self):
         self.dc = _FakeDC()
+        self.group = _FakeGroup()
+
+
+class _FakeGroup:
+    def __init__(self):
+        self.calls = []
+
+    async def send_message(self, group_openid=None, content="", **kw):
+        self.calls.append((group_openid, content, kw))
 
 
 class OutboundRecallTest(unittest.IsolatedAsyncioTestCase):
@@ -84,15 +94,20 @@ class OutboundRecallTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.dc.recalls, [("u", "old-id")])
         self.assertEqual(fake.dc.sent, [("u", "啊不对")])
 
-    def test_media_callback_records_image_id(self):
-        with mock.patch.object(main, "OUTBOUND", self.log):
-            main._media_send_cb("group", "g", "dec-1")(
-                "img-id", {"msg_id": "in", "msg_seq": 2,
-                           "message_reference": {"message_id": "q"}}
-            )
-        rec = self.log.last_unrecalled("group", "g", 100, origin="model")
-        self.assertEqual(rec["msg_id"], "img-id")
-        self.assertEqual(rec["send_kind"], "image")
+    async def test_media_send_uses_botsns_chunked_upload(self):
+        fake = _FakeClient()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "abc123"
+            path.write_bytes(b"PNGDATA")
+            ok = await media.upload_and_send(fake, "g", path, msg_id="in-1")
+        self.assertTrue(ok)
+        group_openid, content, kw = fake.group.calls[0]
+        self.assertEqual(group_openid, "g")
+        self.assertEqual(content, "")
+        self.assertEqual(kw["file_type"], "image")
+        self.assertEqual(kw["file_content"], b"PNGDATA")
+        self.assertEqual(kw["file_name"], "abc123")
+        self.assertEqual(kw["msg_id"], "in-1")
 
 
 if __name__ == "__main__":

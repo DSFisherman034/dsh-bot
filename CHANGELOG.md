@@ -1,3 +1,30 @@
+## 2026-12-17 · v0.86.2 发图改走 botsns 分片上传 + 引用附件兼容
+
+- **发图不再走公网 URL**：用户 2026-12-17 在 botsns 里把富媒体走通了分片上传
+  （`Group.send_message(file_type="image", file_content=<bytes>)` →
+  upload_prepare / 分片 PUT / upload_part_finish / merge）。`media.upload_and_send`
+  改成直接调它，删掉 `publish()` 和 `img.rantindom.com` 公网抓图那条路——那条路有
+  QQ 侧 10 秒抓取超时、`40034003`、`40093007` 等偶发失败，也不再把图库暴露成一个
+  QQ 可抓的 URL。`bot.image_base` / `image_public_dir` 两个配置项不再被代码读取（先留着不删）。
+- **出站回执**：图不再由 media 自己开 httpx，所以 QQ 接口的 response hook 能直接捞到
+  出站 `msg_id`。`main.send_group_image()` 负责在调用前摆好 `CURRENT_SEND`
+  （text="" / kind="image" / decision_id），`_media_send_cb` 删除。
+  撤回自己刚发的图仍然有效（hook 按 `msg_type=7` 记成 image）。
+- **引用附件**：用户给 botsns 的 `quote` 补了 `attachments`。`main.quote_prefix` 现在
+  优先读 `message.quote.attachments`（dict 或对象都认），没有这个字段再退回
+  `rawhook.py` 抄的原始 webhook 包；旧版 botsns 不受影响。
+  引用图下载并描述后，引用块末尾带 `|h=xxxxxxxx`，`collect_prompt_images` 会把被引用
+  图片也作为 ACP image block 交给 DSH（不再只有文字描述）。
+- **get_seq_of_an_id**：发图改走 botsns 的 `send_message` 后，`media.py` 里那套
+  自行取 `get_seq_of_an_id` / 可用 id 队列、自己发 `/messages` 的逻辑整段删除；
+  `SeqStagger` 仍会按 data_manager / public 的差异自动适配，文本发送不变。
+- 测试：`quote_media_check.py` 29/29（新增 `quote.attachments` 直通、`|h=` 标记）；
+  `dsh-bot/tests/` 37 项全过（原 `_media_send_cb` 测试替换为“发图必须带 file_content 调
+  botsns 分片上传”）。另用 botsns `upload_file` 拿 178B PNG 做了真机 dry-run
+  （只预上传/分片/merge，不发消息）：`upload_ok True`。
+- 注：截至 16:47，线上 `/opt/qqbot/botsns` 的 `_QuoteTemplate` 仍只有 id/content，
+  没有 `quote.attachments`；dsh-bot 已按「有就用、没有退 rawhook」兼容，等你推新版。
+
 ## 2026-12-17 · v0.86.1 40054005 规避：群被动回复起始 msg_seq 错开
 
 - 平台工单答复：该 `40054005` 是**被动回复去重校验偶发误拦截**，不是我们重复调用；
