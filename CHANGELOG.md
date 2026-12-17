@@ -1,3 +1,22 @@
+## 2026-12-17 · v0.86.1 40054005 规避：群被动回复起始 msg_seq 错开
+
+- 平台工单答复：该 `40054005` 是**被动回复去重校验偶发误拦截**，不是我们重复调用；
+  临时规避方案是「同群切换不同 `msg_id` 做被动回复时，不要固定从 `msg_seq=0` 开始，
+  可以错开使用序号」。
+- `seqretry.py`：旧的「同 seq 回放」改成 `SeqStagger`。同群每个新 `msg_id` 从
+  1/2/3/4 轮换一个起始序号，再叠加 botsns 的 `used_times`；同一个 `msg_id` 内仍递增，
+  单聊不偏移。这样不会再每个 id 都从 `msg_seq=0` 起。
+- `main.py`：40054005 重试不再钉回同一对 `(msg_id, msg_seq)`，第二次直接拿下一个 seq；
+  日志从「同 seq 重试」改成「换下一个 seq 重试」。
+- 兼容 botsns 2026-12-16 的重构（池子从 `Public` 挪到 `QQClient.data_manager`、
+  删了 `get_seq_of_an_id`）：
+  - `SeqStagger` 自动挑 `data_manager` / `public` 上存在的分配方法；
+  - `media.py` 发图时优先按当前 `msg_id` 走 `get_seq_of_an_id`，没有就退回可用 id 队列；
+  - `group_allows_proactive` 两边都找 `get_group_send_with_mention`。
+- 测试：`dsh-bot/tests/test_seq_stagger.py` 2 项全过；`reference/seq_retry_check.py` 全过；
+  `reference/seq_retry_flow_check.py` 全过（起始 seq=1、失败换 seq 2/3、成功后下一条 seq=3、
+  连败 3 次放弃、非 40054005 不重试）。
+
 ## 2026-12-14 · v0.86.0 模型统一 1214 + 回看/决策/撤回 + 记忆出处
 
 - 按用户「都改，每个改动一个 commit」逐项落地；12 个 commit，可单独 revert。

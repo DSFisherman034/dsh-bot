@@ -21,7 +21,7 @@
 | `outbound.py` | 出站消息回执/撤回账本（`logs/message_events.jsonl`） | 要 |
 | `tools/replay_models.py` | 离线回放：抽真实轮次给 1017/1214 同 prompt 对照 | 不要 |
 | `tests/` | 纯本地单测（不调模型、不碰生产库） | 不要 |
-| `seqretry.py` | 40054005 的同 seq 重试：回放 botsns 上一次真发出去的 (msg_id, msg_seq) | 要 |
+| `seqretry.py` | 40054005 规避：群被动回复按 msg_id 错开起始 msg_seq；失败后换下一个 seq 重试 | 要 |
 | `markup.py` | 彩色字规范化：`$\textcolor{#RRGGBB}{…}$` → QQ markdown 能渲染的写法 | 要 |
 | `agent/AGENTS.md` | **主路径人设与输出纪律**（@/插话/暖场走 DSH，下一轮自动生效） | 不要 |
 | `persona.md` | 兜底人设（DSH 桥挂掉时的本地模型、私信；改了立即生效） | 不要 |

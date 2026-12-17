@@ -44,7 +44,7 @@ import markup  # noqa: E402
 import rawhook  # noqa: E402
 from dshbridge import DshBridge  # noqa: E402
 from memory import Memory  # noqa: E402
-from seqretry import SeqReplay  # noqa: E402
+from seqretry import SeqStagger  # noqa: E402
 from textfix import strip_cjk_ascii_spaces, strip_meta_leak, strip_sources  # noqa: E402
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -75,11 +75,12 @@ PERMANENT_SEND_ERRORS = (
 OWNER_OPENID = "82952E5885E92B9FACA668D1CC5DF08E"  # 深海渔民（dsh-bot 视角）
 MODULE_ERROR_NOTIFIED: dict[str, float] = {}       # 同一错误 1 小时内只私信一次
 
-# 40054005「消息被去重」：不重启、不换池子，把失败的那一对 (msg_id, msg_seq) 原样再发几次，
-# 看平台是不是自己判重了（seqretry.py）。失败那条消息本身还有机会救回来。
+# 40054005「消息被去重」：平台 2026-12-17 工单答复是「被动回复去重校验偶发误拦截」，
+# 建议同群切换不同 msg_id 时不固定从 msg_seq=0 开始、错开使用序号。
+# 新 msg_id 的起始 seq 在 seqretry.py 里错开；失败后重新分配，用下一个 seq 再试。
 SEQ_RETRIES = 2          # 失败后最多再试 2 次（共 3 次）
 SEQ_RETRY_DELAY = 1.0    # 第 n 次重试前等 n 秒
-SEQ_REPLAY: SeqReplay | None = None
+SEQ_STAGGER: SeqStagger | None = None
 
 # ── 日志 ────────────────────────────────────────────────────────────────────
 # 两份落点：
@@ -848,7 +849,7 @@ async def _confirm_continue(group, since_id, remaining, sent_count):
 
 async def _send_part(group, part, msg_id, quote, use_md):
     """发一条气泡。引用发送失败就退回不带引用，但 40054005 不在这里吞——
-    那个交给 send_group 的同 seq 重试，别把它换成一次新的 seq 消耗。"""
+    那个交给 send_group，失败后换下一个 seq 重试。"""
     try:
         if use_md:
             # QQ 的 @ 标签只在 markdown 消息里渲染
@@ -958,24 +959,17 @@ async def send_group(group, text, msg_id=None, quote_id=None, since_id=None,
                 try:
                     while True:
                         try:
-                            if attempt == 0 or SEQ_REPLAY is None:
-                                await _send_part(group, part, msg_id, quote, use_md)
-                            else:
-                                with SEQ_REPLAY.replay(group) as pinned:
-                                    await _send_part(group, part, msg_id, quote, use_md)
-                                if pinned:
-                                    log.info("40054005 同 seq 重试成功 group=%s: %s",
-                                             group[:8], part[:60])
-                                else:
-                                    log.info("40054005 重试成功（没记到上次的 seq，用的新 seq）group=%s",
-                                             group[:8])
+                            await _send_part(group, part, msg_id, quote, use_md)
+                            if attempt:
+                                log.info("40054005 换 seq 重试成功 group=%s: %s",
+                                         group[:8], part[:60])
                             break
                         except qqexc.ModuleError as exc:
                             if (getattr(exc, "err_code", None) != 40054005
                                     or attempt >= SEQ_RETRIES):
                                 raise
                             attempt += 1
-                            log.warning("40054005 消息被去重，同 seq 重试 %d/%d group=%s: %s",
+                            log.warning("40054005 消息被去重，换下一个 seq 重试 %d/%d group=%s: %s",
                                         attempt, SEQ_RETRIES, group[:8], part[:40])
                             await asyncio.sleep(SEQ_RETRY_DELAY * attempt)
                 finally:
@@ -1330,8 +1324,12 @@ def group_allows_proactive(group: str) -> bool:
     except Exception:
         pass
     try:
-        if CLIENT is not None and CLIENT.public.get_group_send_with_mention(group):
-            return False
+        if CLIENT is not None:
+            for owner in (getattr(CLIENT, "data_manager", None),
+                          getattr(CLIENT, "public", None)):
+                check = getattr(owner, "get_group_send_with_mention", None)
+                if callable(check) and check(group):
+                    return False
     except qqexc.ModuleError as exc:
         # 库写错：报给用户，但别因为查不到就把这个群静音
         try:
@@ -2238,7 +2236,7 @@ async def start_bridge():
 # ---------------- 启动 ----------------
 
 async def main():
-    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_REPLAY, KNOWLEDGE, DECISIONS, ARCHIVE_RECALL, OUTBOUND
+    global CONFIG, MEMORY, BRAIN, CLIENT, SEQ_STAGGER, KNOWLEDGE, DECISIONS, ARCHIVE_RECALL, OUTBOUND
 
     CONFIG = configparser.ConfigParser()
     CONFIG.read(BASE_DIR / "config.ini", encoding="utf-8")
@@ -2327,8 +2325,8 @@ async def main():
         CLIENT.app.setup_webhook()
     CLIENT.app.setup_webhook = lambda: None
 
-    SEQ_REPLAY = SeqReplay(CLIENT.public)
-    log.info("40054005 同 seq 重试已就绪")
+    SEQ_STAGGER = SeqStagger(CLIENT)
+    log.info("群聊被动回复 msg_seq 错开已就绪")
 
     # 把 QQ 接口 4xx 的 trace_id 记下来：40054005 要找平台排查，只有 msg_id 不够，
     # 腾讯那边认的是 trace_id（响应头 X-Tps-Trace-Id / body 里的 trace_id）。

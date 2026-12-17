@@ -1,96 +1,118 @@
-"""同 seq 重试：验证 40054005「消息被去重」到底是不是平台自己判重了。
+"""群聊被动回复 msg_seq 分配（40054005 临时规避）。
 
-背景：botsns 的 `Public.get_an_available_id` / `get_seq_of_an_id` 每次调用都会把
-`used_times` +1，所以「出错了再调一次」拿到的一定是**下一个** seq —— 这既不是同 seq
-重试，也验证不了「平台是不是把同一个 (msg_id, msg_seq) 判了两次」。
+平台 2026-12-17 工单答复：40054005 是「被动回复去重校验偶发误拦截」，
+并建议同群切换不同 msg_id 做被动回复时不要固定从 msg_seq=0 开始，
+错开使用序号。
 
-这里在 dsh-bot 进程里给这两个分配方法套一层壳，**不碰 botsns 源码**：
+botsns 的可用 id 池给每个 msg_id 的 seq 从 used_times=0 递增。这里在外层
+给每个群的新 msg_id 轮换一个起始序号 1..4，再叠加 botsns 的 used_times：
+同一 msg_id 之内序号仍然递增，不同 msg_id 的起始序号错开。单聊不处理。
 
-  - 每次分配都记下 (群, msg_id, seq)；
-  - `replay(group)` 期间，该群的下一次分配钉回上次那对值，且不再消耗 used_times。
+兼容两版 botsns：
+  - 2026-12-16 前：池子和 get_seq_of_an_id 在 Public 上；
+  - 之后：池子挪到 QQClient.data_manager，get_seq_of_an_id 已删除。
+media.py 发图时按实际存在的分配口径走。
 
-失败的请求在 botsns 里已经 +1 过 used_times 了，重试钉回去不会重复记账。
-结果只有两种：发出来了（那 40054005 就是偶然/平台侧问题，消息得救），
-或者照样 40054005（说明平台确实按 (msg_id, msg_seq) 去重，seq 池子的账和它不一致）。
+不再做同 seq 回放：平台已确认是误拦截，同 seq 重发仍会被拦；调用方
+失败后重新分配即可得到下一个 seq。
 """
 
 from __future__ import annotations
 
-import contextlib
 import logging
 
-log = logging.getLogger("dshbot.seqretry")
+log = logging.getLogger("dshbot.seqstagger")
 
-Pair = tuple[str, int]  # (msg_id, msg_seq)
+# 每个群按新 msg_id 轮换的起始序号；避开平台误拦截的 seq=0。
+_START_SEQ = (1, 2, 3, 4)
 
 
-class SeqReplay:
-    """给 botsns 的 Public 实例打补丁，记录并回放 (msg_id, msg_seq)。"""
+class SeqStagger:
+    """给 botsns 的可用 id 分配套一层，错开同群不同 msg_id 的起始 seq。"""
 
-    def __init__(self, public):
-        self.public = public
-        # 群 -> 上一次真正发给平台的 (msg_id, seq)
-        self._last: dict[str, Pair] = {}
-        # 群 -> 本次要钉住的 (msg_id, seq)；只在 replay() 里存在
-        self._pin: dict[str, Pair] = {}
+    def __init__(self, target):
+        self._orig_available = None
+        self._orig_seq_of = None
+        self._orig_insert = None
+        self._last: dict[str, tuple[str, int]] = {}
+        self._start: dict[tuple[str, str], int] = {}
+        self._next_start: dict[str, int] = {}
+        self._group_of: dict[str, str] = {}
 
-        self._orig_available = public.get_an_available_id
-        self._orig_seq_of = public.get_seq_of_an_id
-        # 实例属性覆盖，不影响其他进程/其他 Public 实例
-        public.get_an_available_id = self._available
-        public.get_seq_of_an_id = self._seq_of
+        alloc = self._pick_allocator(target)
+        self.allocator = alloc
 
-    # ---- 替换掉的两个分配函数 -------------------------------------------
+        orig_available = getattr(alloc, "get_an_available_id", None)
+        if callable(orig_available):
+            self._orig_available = orig_available
+            alloc.get_an_available_id = self._available
+
+        orig_seq_of = getattr(alloc, "get_seq_of_an_id", None)
+        if callable(orig_seq_of):
+            self._orig_seq_of = orig_seq_of
+            alloc.get_seq_of_an_id = self._seq_of
+
+        orig_insert = getattr(alloc, "insert_an_available_id", None)
+        if callable(orig_insert):
+            self._orig_insert = orig_insert
+            alloc.insert_an_available_id = self._insert
+
+    @staticmethod
+    def _pick_allocator(target):
+        # 新版 botsns：QQClient.data_manager；旧版：QQClient.public。
+        for attr in ("data_manager", "public"):
+            obj = getattr(target, attr, None)
+            if obj is not None and callable(getattr(obj, "get_an_available_id", None)):
+                return obj
+        if callable(getattr(target, "get_an_available_id", None)):
+            return target
+        raise AttributeError("找不到 botsns 的 get_an_available_id（data_manager/public）")
+
+    def _send_seq(self, group: str, msg_id: str, raw_seq: int) -> int:
+        key = (group, msg_id)
+        base = self._start.get(key)
+        if base is None:
+            n = self._next_start.get(group, 0)
+            base = _START_SEQ[n % len(_START_SEQ)]
+            self._next_start[group] = n + 1
+            self._start[key] = base
+            log.debug("群 %s 新 msg_id 起始 seq=%d msg_id=%s",
+                      group[:8], base, msg_id[:24])
+        return base + int(raw_seq)
+
     def _available(self, group_openid=None, user_openid=None):
-        pin = self._pin.pop(group_openid, None) if group_openid else None
-        if pin:
-            log.info("同 seq 重放：群 %s 钉回 msg_id=%s seq=%s",
-                     group_openid[:8], pin[0][:24], pin[1])
-            return pin[0], pin[1]
-
-        msg_id, seq = self._orig_available(group_openid=group_openid,
-                                           user_openid=user_openid)
+        msg_id, seq = self._orig_available(
+            group_openid=group_openid, user_openid=user_openid)
         if group_openid and msg_id is not None and seq is not None:
+            self._group_of[msg_id] = group_openid
+            seq = self._send_seq(group_openid, msg_id, seq)
             self._last[group_openid] = (msg_id, seq)
         return msg_id, seq
 
     def _seq_of(self, msg_id, group_openid=None):
-        # botsns 新版 get_seq_of_an_id(msg_id) 不再收 group_openid；
-        # media.upload_and_send 还会把群传进来，用来做同 seq 重放。
+        if group_openid is None:
+            group_openid = self._group_of.get(msg_id)
         if group_openid is None:
             for g, pair in self._last.items():
                 if pair[0] == msg_id:
                     group_openid = g
                     break
-        pin = self._pin.pop(group_openid, None) if group_openid else None
-        if pin and pin[0] == msg_id:
-            log.info("同 seq 重放（仅@群）：群 %s msg_id=%s seq=%s",
-                     group_openid[:8], msg_id[:24], pin[1])
-            return pin[1]
-
         seq = self._orig_seq_of(msg_id)
         if group_openid and msg_id and seq is not None:
+            seq = self._send_seq(group_openid, msg_id, seq)
             self._last[group_openid] = (msg_id, seq)
         return seq
 
-    # ---- 对调用方暴露的接口 ---------------------------------------------
-    def last(self, group: str) -> Pair | None:
+    def _insert(self, msg_id, received_time, group_openid=None, user_openid=None):
+        if group_openid and msg_id:
+            self._group_of[msg_id] = group_openid
+        return self._orig_insert(
+            msg_id, received_time,
+            group_openid=group_openid, user_openid=user_openid)
+
+    # ---- 供日志/测试查看 ------------------------------------------------
+    def last(self, group: str):
         return self._last.get(group)
 
-    def has_pair(self, group: str) -> bool:
-        return group in self._last
-
-    @contextlib.contextmanager
-    def replay(self, group: str):
-        """进入重试：该群的下一次分配钉回上一次失败的那一对。
-
-        yield 一个 bool：True = 确实钉住了（同 seq 重试），False = 没有可回放的
-        (msg_id, seq)（比如仅@群里这个 id 根本不在 botsns 池子里，那次没带 seq）。
-        """
-        pair = self._last.get(group)
-        if pair:
-            self._pin[group] = pair
-        try:
-            yield pair is not None
-        finally:
-            self._pin.pop(group, None)
+    def start_seq(self, group: str, msg_id: str):
+        return self._start.get((group, msg_id))

@@ -397,12 +397,17 @@ async def upload_and_send(client, group: str, path: Path, msg_id: str | None = N
                     log.warning("上传没拿到 file_info：%s", json.dumps(info, ensure_ascii=False)[:200])
                     return False
 
-                # 被动回复优先用当前消息的 id，否则走可用 id 队列
+                # 被动回复优先用当前消息的 id，否则走可用 id 队列；
+                # 新版 botsns 把池子挪到 data_manager 并删了 get_seq_of_an_id。
+                alloc = getattr(client, "data_manager", None)
+                if not callable(getattr(alloc, "get_an_available_id", None)):
+                    alloc = public
                 msg_seq = None
-                if msg_id is not None:
-                    msg_seq = public.get_seq_of_an_id(msg_id, group)
+                if msg_id is not None and callable(
+                        getattr(alloc, "get_seq_of_an_id", None)):
+                    msg_seq = alloc.get_seq_of_an_id(msg_id, group)
                 else:
-                    msg_id, msg_seq = public.get_an_available_id(group_openid=group)
+                    msg_id, msg_seq = alloc.get_an_available_id(group_openid=group)
 
                 payload = {"msg_type": 7, "media": {"file_info": file_info}, "content": ""}
                 if msg_id is not None and msg_seq is not None:
