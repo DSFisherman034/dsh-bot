@@ -15,7 +15,9 @@
   - `group_allows_proactive` 两边都找 `get_group_send_with_mention`。
 - 测试：`dsh-bot/tests/test_seq_stagger.py` 2 项全过；`reference/seq_retry_check.py` 全过；
   `reference/seq_retry_flow_check.py` 全过（起始 seq=1、失败换 seq 2/3、成功后下一条 seq=3、
-  连败 3 次放弃、非 40054005 不重试）。
+  连败 3 次放弃、非 40054005 不重试）。用假网络走 botsns `group.send_message`：同一个
+  `msg_id` 依次 seq 1/2/3/4/5，换下一个 `msg_id` 起始 seq=2。
+- 已部署：2026-12-17 14:50 重启；`/health` 200，启动日志「群聊被动回复 msg_seq 错开已就绪」。
 
 ## 2026-12-14 · v0.86.0 模型统一 1214 + 回看/决策/撤回 + 记忆出处
 
