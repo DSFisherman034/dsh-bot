@@ -280,6 +280,10 @@ async def quote_prefix(message, group: str) -> str | None:
     if not atts:
         raw = rawhook.take(message.id)
         atts = rawhook.quoted_attachments(raw, quote.id)
+        if not atts:
+            log.info("引用图片没拿到附件（quote.attachments 空、rawhook 也没有）"
+                     " quote_id=%s msg=%s", str(quote.id)[:20], str(message.id)[:20])
+            return None
     try:
         for att in atts:
             ctype = (_att_get(att, "content_type") or "").lower()
