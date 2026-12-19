@@ -34,6 +34,8 @@ async def one(h, path, cfg, sem):
     async with sem:
         if not path or not Path(path).exists():
             return h, "其他", ""
+        configured = cfg.get("ai", "character_ref", fallback="").strip()
+        reference = Path(configured).expanduser() if configured else media.DEFAULT_REFERENCE
         kind, desc = await media.analyze(
             Path(path),
             cfg.get("ai", "base_url").strip(),
@@ -42,6 +44,7 @@ async def one(h, path, cfg, sem):
             limit=cfg.getint("ai", "vision_desc_chars", fallback=media.MAX_DESC),
             edge=cfg.getint("ai", "image_max_edge", fallback=media.DEFAULT_EDGE),
             ocr_limit=cfg.getint("ai", "vision_ocr_chars", fallback=media.MAX_OCR),
+            reference=reference,
         )
         return h, kind, desc
 

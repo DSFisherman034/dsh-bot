@@ -49,6 +49,10 @@ MAX_ORIGINAL_BYTES = 20 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 DEFAULT_EDGE = 1280
 DEFAULT_QUALITY = 82
+# 认人用的参考图本身就是低清 JPEG；万一被换成大图，也按这个边长压回去
+REFERENCE_EDGE = 512
+# 工作区里的小参考图；config.ini [ai] character_ref 可以覆盖
+DEFAULT_REFERENCE = Path("/home/dsfisherman/dsh/大肥鱼参考图-低清.jpg")
 
 MIME_EXT = {
     "image/png": ".png",
@@ -186,6 +190,31 @@ ANALYZE_PROMPT = (
     "文字：<照抄图里能看清的文字，保留原顺序，用空格隔开；没有文字就写「无」>\n"
 )
 
+ANALYZE_REFERENCE_NOTE = (
+    "第一张图是角色「大肥鱼」（DaiFeiYu）的参考图，只用来认人："
+    "不要描述它，也不要照抄它里面的文字、排版、表情集或三视图。"
+    "第二张图才是要描述的图；下面的类别、描述、文字都只针对第二张图。"
+    "配色正确（蓝发、鲸鱼鳍耳、鲸鱼尾巴、蓝白女仆装）的是大肥鱼；"
+    "换了颜色、材质或服装（例如通体青铜色、绿头发、石像、换装）但外形相同的也是大肥鱼。"
+    "出现大肥鱼时直接用「大肥鱼」称呼她，"
+    "不要用「蓝发少女」「女仆装角色」「鱼尾少女」这类外貌词代替角色名；"
+    "不是她就照常描述。\n"
+)
+
+
+def analyze_content(prompt: str, target: tuple[str, bytes],
+                    reference: tuple[str, bytes] | None = None) -> list[dict]:
+    """拼视觉模型的消息 content：文字 +（可选）参考图 + 待描述图。"""
+    def data_url(got: tuple[str, bytes]) -> str:
+        mime, raw = got
+        return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+
+    content = [{"type": "text", "text": prompt}]
+    if reference is not None:
+        content.append({"type": "image_url", "image_url": {"url": data_url(reference)}})
+    content.append({"type": "image_url", "image_url": {"url": data_url(target)}})
+    return content
+
 
 def parse_analysis(text: str, limit: int = MAX_DESC,
                    ocr_limit: int = MAX_OCR) -> tuple[str, str]:
@@ -231,30 +260,37 @@ def parse_analysis(text: str, limit: int = MAX_DESC,
 
 async def analyze(path: Path, base_url: str, api_key: str, model: str,
                   limit: int = MAX_DESC, edge: int = DEFAULT_EDGE,
-                  ocr_limit: int = MAX_OCR) -> tuple[str, str]:
+                  ocr_limit: int = MAX_OCR,
+                  reference: Path | None = None) -> tuple[str, str]:
     """看一张图，返回 (类别, 描述+OCR)。失败返回 ("其他", "")。
 
     类别：表情包 / 截图 / 广告 / 照片 / 其他。只有"表情包"会进图库，
     其余（游戏截图、广告、照片）只存文件与描述给当轮上下文用。
     OCR 文字缀在描述后面（见 parse_analysis），截图才有内容。
     先 prepare 成小块再上传；关掉 enable_thinking 后同图从 ~12s 降到 ~1s。
+    reference 是大肥鱼参考图，随图一起送给模型认人；读不到就只发待描述图，
+    不因为参考图缺失把整次描述拖垮。
     """
     got = prepare(path, edge=edge)
     if not got:
         log.warning("图片分析跳过：准备失败 %s", path)
         return "其他", ""
-    mime, data = got
-    b64 = base64.b64encode(data).decode()
+    prompt = ANALYZE_PROMPT.format(limit=limit)
+    reference_got = None
+    if reference is not None:
+        reference_got = prepare(reference, edge=min(edge, REFERENCE_EDGE))
+        if reference_got is None:
+            log.warning("参考图读不了，这次不认人：%s", reference)
+        else:
+            prompt = ANALYZE_REFERENCE_NOTE + prompt
+    content = analyze_content(prompt, got, reference_got)
 
     url = f"{base_url.rstrip('/')}/chat/completions"
     base_payload = {
         "model": model,
         "messages": [{
             "role": "user",
-            "content": [
-                {"type": "text", "text": ANALYZE_PROMPT.format(limit=limit)},
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-            ],
+            "content": content,
         }],
         "max_tokens": 420,
         "temperature": 0.2,
@@ -284,10 +320,12 @@ async def analyze(path: Path, base_url: str, api_key: str, model: str,
 
 async def describe(path: Path, base_url: str, api_key: str, model: str,
                    limit: int = MAX_DESC, edge: int = DEFAULT_EDGE,
-                   ocr_limit: int = MAX_OCR) -> str:
+                   ocr_limit: int = MAX_OCR,
+                   reference: Path | None = None) -> str:
     """只要描述（兼容旧调用）；分类走 analyze()。"""
     _kind, desc = await analyze(path, base_url, api_key, model, limit=limit,
-                                edge=edge, ocr_limit=ocr_limit)
+                                edge=edge, ocr_limit=ocr_limit,
+                                reference=reference)
     return desc
 
 

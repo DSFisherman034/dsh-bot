@@ -229,6 +229,12 @@ def split_bubbles(text: str, limit: int) -> list[str]:
 
 
 
+def vision_reference() -> Path:
+    """看图时随图发给模型的角色参考图（低清大肥鱼）；config 留空用工作区默认。"""
+    configured = CONFIG.get("ai", "character_ref", fallback="").strip()
+    return Path(configured).expanduser() if configured else media.DEFAULT_REFERENCE
+
+
 async def describe_image(h: str, path: Path) -> tuple[str, str]:
     """图库里已有描述就复用，没有就现看一次；返回 (类别, 描述+OCR)。"""
     row = MEMORY.get_image(h)
@@ -243,6 +249,7 @@ async def describe_image(h: str, path: Path) -> tuple[str, str]:
         limit=CONFIG.getint("ai", "vision_desc_chars", fallback=media.MAX_DESC),
         edge=CONFIG.getint("ai", "image_max_edge", fallback=media.DEFAULT_EDGE),
         ocr_limit=CONFIG.getint("ai", "vision_ocr_chars", fallback=media.MAX_OCR),
+        reference=vision_reference(),
     )
     MEMORY.put_image(h, path, desc, kind)
     if kind == "表情包" and desc:
