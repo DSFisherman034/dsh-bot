@@ -1,3 +1,17 @@
+## 2026-12-24 · v0.86.7 余额不足提示与失败不重排
+
+- 12:14 起 DeepSeek 账户余额耗尽，`_ambient_round` 失败后 `finally` 仍按
+  `LAST_SEEN_ID` 判断“有外部新消息”并重排，约每 12 秒空转一次，每个失败轮次
+  被档案馆记成 SKIP（当天一度 180+ 条）。
+- `ask_dsh` 捕获 `Insufficient Balance` / `ACCOUNT_QUOTA`：在群里直发一条提示
+  （不写 `data.db`，不进入下一轮 prompt，所以不进档案馆）；记 `BALANCE_ERRORS`，
+  `reply_group` 遇到余额不足不再走本地 Brain 兜底；成功调用后清除标记。
+- `_ambient_round` 遇到 `error` / `no_bridge` 不再自动重排，等新消息再触发。
+- 档案馆 `indexer.py` 丢弃 `turn/end` 为 `ACCOUNT_QUOTA`/`Insufficient Balance` 的
+  失败轮次（不是真实 SKIP），`server.py` 决策面板也过滤这类记录；重建后清掉历史
+  所有余额不足轮次（含 12-01 的 221 条、11-24 的 4 条、今天 177 条），真实 SKIP 保留。
+- 单测新增“余额不足只提示一次/不写上下文”“失败后不重排”，dsh-bot 全 43 项通过。
+
 ## 2026-12-24 · v0.86.6 群记忆总结不再被截断成半句
 
 - 用户发现群内记忆里 `[12-22 13:16] 深海渔民称 Claude 现在连 CoT` 断在半句。

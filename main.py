@@ -151,6 +151,8 @@ OUTBOUND: OutboundLog | None = None
 LAST_PROMPT_TS: dict[str, float] = {}
 LAST_DECISION_ID: dict[str, str | None] = {}
 LAST_DECISION_OUTCOME: dict[str, str] = {}
+BALANCE_NOTICED: set[str] = set()
+BALANCE_ERRORS: set[str] = set()
 # 消息 id 游标：给 DSH 的增量按 id 算，不用本机时间（平台时间慢 1-2 秒会漏消息）
 LAST_SEEN_ID: dict[str, int] = {}
 PENDING_SEEN: dict[str, int] = {}
@@ -172,6 +174,26 @@ def group_turn_lock(group: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         GROUP_TURN_LOCKS[group] = lock
     return lock
+
+
+def _is_balance_error(exc) -> bool:
+    """DeepSeek 账户余额不足（DSH 会包成 RuntimeError，带 402/ACCOUNT_QUOTA）。"""
+    text = str(exc or "")
+    return "Insufficient Balance" in text or "ACCOUNT_QUOTA" in text
+
+
+async def notify_balance(group: str) -> None:
+    """余额不足时在群里提示一次；绕过 data.db 上下文，所以不会进档案馆。"""
+    if (group in BALANCE_NOTICED or group.startswith(("debug:", "dc:"))
+            or CLIENT is None):
+        return
+    try:
+        await CLIENT.group.send_message(group, "DeepSeek 账户余额不足，我先说不了话；充上以后再继续。")
+    except Exception:
+        log.exception("余额不足提示发送失败 group=%s", group[:8])
+        return
+    BALANCE_NOTICED.add(group)
+    log.warning("余额不足，已在群里提示 group=%s", group[:8])
 
 
 def chat_settings(cfg) -> tuple[str, str, str]:
@@ -564,6 +586,7 @@ def schedule_ambient(group):
 async def _ambient_round(group):
     debounce = CONFIG.getint("behavior", "ambient_debounce", fallback=10)
     started = time.time()
+    failed = False
     try:
         await asyncio.sleep(debounce)
         async with group_turn_lock(group):
@@ -575,6 +598,9 @@ async def _ambient_round(group):
             quote_since = LAST_SEEN_ID.get(group, 0)
             cut_id = MEMORY.max_id(group)
             text = await ask_dsh(group, ambient_instruction(group), trigger="ambient")
+            if LAST_DECISION_OUTCOME.get(group) in ("error", "no_bridge"):
+                failed = True
+                return
             if not text:
                 log.info("插话跳过[模型决定不说] group=%s", group[:8])
                 return
@@ -589,12 +615,14 @@ async def _ambient_round(group):
             await send_group(group, text, msg_id=None, quote_id=quote, since_id=cut_id,
                              decision_id=LAST_DECISION_ID.get(group))
     except Exception:
+        failed = True
         log.exception("插话回合出错 group=%s", group[:8])
     finally:
         AMBIENT_PENDING.pop(group, None)
         # 这一轮处理期间又有了外部消息（真人/其他 bot）才再开一个窗口。
         # 不能拿 MAX(ts) 比：自己刚发的回复也在这张表里，会导致无限自问自答。
-        if MEMORY.has_external_since(group, LAST_SEEN_ID.get(group, 0), SELF_NAMES):
+        if not failed and MEMORY.has_external_since(
+                group, LAST_SEEN_ID.get(group, 0), SELF_NAMES):
             schedule_ambient(group)
 
 
@@ -721,7 +749,9 @@ async def reply_group(group, task, who, msg_id=None, message=None):
         text = await ask_dsh(group, f"最后一条是 {who} @ 你，回他一句。", who, message,
                              with_images=with_images, trigger="addressed")
 
-        if not text and (BRIDGE is None or LAST_DECISION_OUTCOME.get(group) == "error"):
+        if not text and (BRIDGE is None or (
+                LAST_DECISION_OUTCOME.get(group) == "error"
+                and group not in BALANCE_ERRORS)):
             # 只有桥挂了才用本地模型兜底；DSH 主动 SKIP/空回复是它的决定，别再补一嘴
             rows = MEMORY.recent_messages(group, minutes=90)
             kn = KNOWLEDGE.block(group, "\n".join(c for _a, c, _ts, _b in rows[-10:])) \
@@ -1968,6 +1998,8 @@ async def ask_dsh(group: str, instruction: str, who: str = "", message=None,
             resume_sid=MEMORY.get_state(key),
             images=images,
         )
+        BALANCE_ERRORS.discard(group)
+        BALANCE_NOTICED.discard(group)
         # 这一批消息已经进了 DSH 会话，游标才推进；失败不推进，下一轮重发
         LAST_SEEN_ID[group] = PENDING_SEEN.pop(group, LAST_SEEN_ID.get(group, 0))
         sid = BRIDGE.sessions.get(group)
@@ -1978,8 +2010,13 @@ async def ask_dsh(group: str, instruction: str, who: str = "", message=None,
                      len(images), sum(len(d) for _m, d in images), group[:8])
     except Exception as exc:
         PENDING_SEEN.pop(group, None)  # 没送进去，下一轮重发这一批
+        balance_error = _is_balance_error(exc)
+        if balance_error:
+            BALANCE_ERRORS.add(group)
         log.exception("DSH 桥调用失败")
         record("error", error=f"{type(exc).__name__}: {exc}")
+        if balance_error:
+            await notify_balance(group)
         return None
     sid = BRIDGE.sessions.get(group)
     if not text:
