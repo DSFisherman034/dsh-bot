@@ -2056,10 +2056,12 @@ async def summarize_group(group: str) -> int:
         "例：A 提的某 VSCode 扩展参数补全 bug，作者用 PR #123 修复并关闭。\n"
         "没有就只输出 NONE。"
     )
+    meta = {}
     try:
         text = await BRAIN.complete(
             system, "群聊：\n" + "\n".join(lines),
-            temperature=0.2, max_tokens=240, enable_thinking=False,
+            temperature=0.2, max_tokens=400, enable_thinking=False,
+            thinking="disabled", meta=meta,
         )
     except Exception:
         log.exception("群记忆总结调用失败 group=%s", group[:8])
@@ -2070,6 +2072,11 @@ async def summarize_group(group: str) -> int:
         if not line or line.upper() == "NONE":
             continue
         events.append(line)
+    if meta.get("finish_reason") == "length" and events:
+        # 被 token 上限截断时最后一行可能是半句，丢掉它，别把断句写进群记忆
+        events = events[:-1]
+        log.warning("群记忆总结被截断（finish_reason=length），最后一行已丢弃 group=%s",
+                    group[:8])
     if len(events) == 1:
         parts = [p.strip() for p in events[0].split("。") if p.strip()]
         if len(parts) > 1:

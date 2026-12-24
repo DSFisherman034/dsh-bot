@@ -1,3 +1,17 @@
+## 2026-12-24 · v0.86.6 群记忆总结不再被截断成半句
+
+- 用户发现群内记忆里 `[12-22 13:16] 深海渔民称 Claude 现在连 CoT` 断在半句。
+- 根因：`summarize_group()` 用 `[chat]` 的 deepseek-flash 总结，`max_tokens=240`；
+  但 DeepSeek 官方 API 不认 `enable_thinking=False`（那是阿里/Qwen 的参数），照样出 CoT，
+  推理 token 也计入 `max_tokens`，写第二、三条时预算用完就被截断。
+  `Brain.complete()` 不返回 `finish_reason`，半句直接存进 `memories`。
+- 修法：`Brain.complete()` 新增 `thinking`（DeepSeek 传 `{"type": "disabled"}`，实测
+  `reasoning_tokens=0`）和 `meta`（带出 `finish_reason`/`usage`）；`summarize_group()` 改为
+  `thinking="disabled"`、`max_tokens=400`；`finish_reason=length` 时丢掉最后一行半句并记 WARNING。
+  `respond()` 不受影响（仍走默认思考 + `clean()` 截句）。
+- 同库近期被截断的群记忆（453/458/462/465/473/474/478/485/489/491/492）已修 485 那条；
+  其余是同一 bug 留下的旧数据。
+
 ## 2026-12-23 · v0.86.5 不误伤自己的外号/尾巴动作
 
 - 用户反馈：`大肥鱼，尾巴拍拍地` 那样可以；`（你现在是大肥鱼，你的尾巴可以拍地）（你的尾巴激烈地拍地）`

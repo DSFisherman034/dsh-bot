@@ -58,7 +58,7 @@ class Brain:
     # ---------- 调用 ----------
 
     async def complete(self, system: str, user: str, temperature=None, max_tokens=None,
-                       enable_thinking=None) -> str:
+                       enable_thinking=None, thinking=None, meta=None) -> str:
         payload = {
             "model": self.model,
             "messages": [
@@ -70,6 +70,10 @@ class Brain:
         }
         if enable_thinking is not None:
             payload["enable_thinking"] = enable_thinking
+        if thinking is not None:
+            # DeepSeek 官方 API 用 thinking:{type:disabled} 关思考；
+            # enable_thinking 是阿里/Qwen 的参数，DeepSeek 会忽略它。
+            payload["thinking"] = {"type": thinking}
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         last = None
         for _ in range(2):
@@ -78,7 +82,12 @@ class Brain:
                     f"{self.base_url}/chat/completions", headers=headers, json=payload
                 )
                 resp.raise_for_status()
-                return resp.json()["choices"][0]["message"]["content"] or ""
+                data = resp.json()
+                choice = data["choices"][0]
+                if meta is not None:
+                    meta["finish_reason"] = choice.get("finish_reason")
+                    meta["usage"] = data.get("usage")
+                return choice["message"]["content"] or ""
             except Exception as exc:  # 网络抖动重试一次
                 last = exc
                 await asyncio.sleep(0.8)
