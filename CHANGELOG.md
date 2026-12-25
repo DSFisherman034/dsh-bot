@@ -1,3 +1,14 @@
+## 2026-12-25 · v0.86.8 群戳一戳响应
+
+- 接 botsns 新回调 `on_get_group_nudge`：群戳一戳按普通群消息的待遇处理——
+  `[戳一戳] 原话` 记进流水和下一轮 prompt；`to.is_you` 时按 @ 的待遇立刻回，
+  戳别人则按 `reply_policy` 走插话。
+- 被戳时提示词是「最后一条是 X 戳了戳你，回他一句。」；`reply_group` 新增可选
+  `instruction`，正常 @ 路径不变。
+- 当前 botsns 的戳一戳模板没有 msg_id/timestamp：落库 `msg_id` 留空、不引用，
+  回复走主动消息；以后模板补了 `id` 会自动拿它当被动回复 id。
+- 新增 `tests/test_nudge.py`（5 项）；dsh-bot 全 48 项单测通过。
+
 ## 2026-12-24 · v0.86.7 余额不足提示与失败不重排
 
 - 12:14 起 DeepSeek 账户余额耗尽，`_ambient_round` 失败后 `finally` 仍按

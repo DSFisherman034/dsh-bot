@@ -396,6 +396,11 @@ class Callbacks(QQCallbacks):
         asyncio.create_task(handle_group(message, addressed=True))
         return None
 
+    async def on_get_group_nudge(self, payload):
+        # 群戳一戳也是交互：戳我 = 叫我；戳别人按非 @ 消息的待遇走
+        asyncio.create_task(handle_group_nudge(payload))
+        return None
+
 
 def is_addressed(message) -> bool:
     """这条是不是在叫我。
@@ -433,7 +438,57 @@ def is_addressed(message) -> bool:
         pass
     return False
 
+
+def nudge_parts(payload) -> tuple[str, str, bool]:
+    """群戳一戳 -> (谁戳的, 给模型看的文本, 是不是戳我)。
+
+    botsns 的 _GroupNudgeTemplate 只有 group_openid/from_/to/text；text 是平台原话
+    （如「小华戳了戳你」）。加 [戳一戳] 前缀，模型和流水里都能认出这不是普通发言。
+    """
+    frm = getattr(payload, "from_", None)
+    to = getattr(payload, "to", None)
+    author = ((getattr(frm, "nickname", "") or getattr(frm, "username", "")) or "?").strip()
+    target = ((getattr(to, "nickname", "") or getattr(to, "username", "")) or "?").strip()
+    to_me = bool(getattr(to, "is_you", False))
+    text = (getattr(payload, "text", "") or "").strip()
+    if text:
+        content = f"[戳一戳] {text}"
+    else:
+        content = f"[戳一戳] {author} 戳了戳{'你' if to_me else target}"
+    return author, content, to_me
+
 # ---------------- 处理消息 ----------------
+
+async def handle_group_nudge(payload):
+    """把群戳一戳当成一条群消息：入流水、戳我就回、戳别人按插话规则。"""
+    group = getattr(payload, "group_openid", "") or ""
+    try:
+        frm = getattr(payload, "from_", None)
+        author, content, to_me = nudge_parts(payload)
+        author_openid = getattr(frm, "openid", "") or ""
+        is_bot_author = bool(getattr(frm, "is_bot", False))
+        if is_bot_author and author in SELF_NAMES:
+            log.debug("自己发的戳一戳，忽略 group=%s", group[:8])
+            return
+        event_id = getattr(payload, "id", None)
+        MEMORY.add_message(
+            group, event_id, author, author_openid, content,
+            is_bot=False, ts=time.time(),
+        )
+        MEMORY.ensure_group(group)
+        log.info("收到戳一戳 %s %s: %s", group[:8], author, content[:100])
+        if to_me:
+            await reply_group(
+                group, "addressed", author, msg_id=event_id,
+                instruction=f"最后一条是 {author} 戳了戳你，回他一句。",
+            )
+        elif CONFIG.get("behavior", "reply_policy", fallback="full") == "full":
+            schedule_ambient(group)
+    except qqexc.ModuleError as exc:
+        await report_module_error(exc, f"handle_group_nudge {group[:8]}")
+    except Exception:
+        log.exception("处理群戳一戳出错 group=%s", group[:8])
+
 
 async def handle_group(message, addressed: bool):
     group = message.group_openid
@@ -740,13 +795,13 @@ def ambient_instruction(group: str) -> str:
     )
 
 
-async def reply_group(group, task, who, msg_id=None, message=None):
+async def reply_group(group, task, who, msg_id=None, message=None, instruction=None):
     async with group_turn_lock(group):
         # 被 @ 时才把图本身交给 DSH：它真的能看，插话/暖场就够了文字描述
         cut_id = MEMORY.max_id(group)
         with_images = CONFIG.getboolean("dsh", "attach_images", fallback=True)
         quote = quote_for_addressed(group, message)
-        text = await ask_dsh(group, f"最后一条是 {who} @ 你，回他一句。", who, message,
+        text = await ask_dsh(group, instruction or f"最后一条是 {who} @ 你，回他一句。", who, message,
                              with_images=with_images, trigger="addressed")
 
         if not text and (BRIDGE is None or (
