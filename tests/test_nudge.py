@@ -54,13 +54,13 @@ class NudgeTest(unittest.IsolatedAsyncioTestCase):
     def test_nudge_parts_marks_action(self):
         author, content, to_me = main.nudge_parts(nudge())
         self.assertEqual(author, "小华")
-        self.assertEqual(content, "[戳一戳] 小华戳了戳你")
+        self.assertEqual(content, "[戳一戳] 小华(U1)戳了戳大肥鱼")
         self.assertTrue(to_me)
 
-    def test_nudge_parts_fallback_without_text(self):
+    def test_nudge_parts_ignores_platform_text(self):
         _, content, to_me = main.nudge_parts(nudge(text="", to_me=False))
         self.assertFalse(to_me)
-        self.assertEqual(content, "[戳一戳] 小华 戳了戳大肥鱼")
+        self.assertEqual(content, "[戳一戳] 小华(U1)戳了戳大肥鱼")
 
     async def test_nudge_to_me_is_stored_and_answered(self):
         reply = mock.AsyncMock()
@@ -70,7 +70,7 @@ class NudgeTest(unittest.IsolatedAsyncioTestCase):
             await main.handle_group_nudge(nudge())
         rows = self.memory.recent_messages("G")
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][1], "[戳一戳] 小华戳了戳你")
+        self.assertEqual(rows[0][1], "[戳一戳] 小华(U1)戳了戳大肥鱼")
         reply.assert_awaited_once()
         args, kwargs = reply.await_args
         self.assertEqual(args[0], "G")

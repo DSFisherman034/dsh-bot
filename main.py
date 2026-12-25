@@ -442,19 +442,18 @@ def is_addressed(message) -> bool:
 def nudge_parts(payload) -> tuple[str, str, bool]:
     """群戳一戳 -> (谁戳的, 给模型看的文本, 是不是戳我)。
 
-    botsns 的 _GroupNudgeTemplate 只有 group_openid/from_/to/text；text 是平台原话
-    （如「小华戳了戳你」）。加 [戳一戳] 前缀，模型和流水里都能认出这不是普通发言。
+    文本固定为 `[戳一戳] <昵称>(<openid>)戳了戳<目标>`：把 from_ 的 openid 和
+    被戳的 bot 名字写进去后，同一个人分别戳两个 bot、或者同一个 bot 被戳两次，
+    在档案馆里都不会被去重成一条。平台原话 text 只用来标记，不再拿它拼文本
+    （它只说「戳了戳你」，既没有 openid，也分不清戳的是哪个 bot）。
     """
     frm = getattr(payload, "from_", None)
     to = getattr(payload, "to", None)
     author = ((getattr(frm, "nickname", "") or getattr(frm, "username", "")) or "?").strip()
+    openid = (getattr(frm, "openid", "") or "?").strip()
     target = ((getattr(to, "nickname", "") or getattr(to, "username", "")) or "?").strip()
     to_me = bool(getattr(to, "is_you", False))
-    text = (getattr(payload, "text", "") or "").strip()
-    if text:
-        content = f"[戳一戳] {text}"
-    else:
-        content = f"[戳一戳] {author} 戳了戳{'你' if to_me else target}"
+    content = f"[戳一戳] {author}({openid})戳了戳{target}"
     return author, content, to_me
 
 # ---------------- 处理消息 ----------------

@@ -1,3 +1,13 @@
+## 2026-12-25 · v0.86.9 戳一戳文本解开 from_
+
+- 群戳一戳不再拿平台原话 text 拼文本（它只说「戳了戳你」，没有 from_ 的 openid，
+  也分不清戳的是哪个 bot）；统一渲染成 `[戳一戳] <昵称>(<openid>)戳了戳<目标>`。
+  同一个人分别戳两个 bot、或同一个 bot 被戳两次时文本不再相同，档案馆不会把
+  它们并成一条。
+- 昵称/openid 取自 botsns 的 `_GroupNudgeTemplate.from_`，目标名取自 `to`；
+  `to.is_you` 仍决定要不要立刻回。
+- `tests/test_nudge.py` 更新期望格式（5 项通过）。
+
 ## 2026-12-25 · v0.86.8 群戳一戳响应
 
 - 接 botsns 新回调 `on_get_group_nudge`：群戳一戳按普通群消息的待遇处理——
